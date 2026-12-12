@@ -60,7 +60,7 @@ Input rules, checked before any IPC call; one violation refuses the whole batch:
 - `x` with `dx` or `y` with `dy` is refused; mixing axes (`x` with `dy`) is allowed.
 - Every entry must change something; unknown keys are refused; a (`reference`, `field`) pair may occur once.
 - All numbers must be finite; coordinates go through `checked_board_mm`; the target point is computed in whole nanometres with `checked_add` and range-checked.
-- Size within [0.001, 250] mm (KiCad's `TEXT_MIN_SIZE_MM`/`TEXT_MAX_SIZE_MM`), thickness > 0.
+- Size and thickness within [0.001, 250] mm (KiCad's `TEXT_MIN_SIZE_MM`/`TEXT_MAX_SIZE_MM`); a smaller thickness would round to a zero stroke.
 - The stroke may be at most 25 % of the smaller resulting dimension (KiCad clamps only when drawing and stores the wider value silently, see 6). Checked against the *resulting* size whenever size or thickness is part of the edit.
 - KiCad derives the stroke of bold text itself; `thickness_mm` on bold text is refused.
 - A field on another layer today (e.g. `User.*`) may be edited as long as `layer` is not given.
@@ -84,13 +84,14 @@ Success result: per entry `index`, `reference`, `field`, `changed` and the state
    - Re-read the footprints and match **by KIID**. If a footprint is gone, its guard differs or the field is no longer the planned "before", the commit is dropped with `FieldEditStale`; the handler reports `stale_target` and nothing is written.
    - Only the instance fields (`reference_field`/`value_field`) are changed; `TextAttributes.visible` (deprecated) is left alone.
    - All touched footprints go back in **one** `UpdateItems` (one undo step); nothing else is sent.
-   - Stage 1 of the proof: every sent footprint must come back `ISC_OK` with its KIID. KiCad 10.0.8 echoes the request (P5), so stage 1 checks status and identity only. For this `konnect-ipc` gains `update_items_in_returning`; `update_items_in` delegates to it.
+   - Stage 1 of the proof: every sent footprint must come back `ISC_OK` with its item and KIID. KiCad 10.0.8 echoes the request (P5), so stage 1 checks status and identity only. For this `konnect-ipc` gains `update_items_in_returning`; `update_items_in` delegates to it.
 5. **Read back after `EndCommit`** (stage 2). KiCad shows the change through `GetItems` only after the commit.
    - Each touched footprint is matched by KIID; a missing one is an error.
    - The expected footprint is the in-commit "before" with the planned fields put in. It must equal the readback **exactly** (whole `FootprintInstance`: pads with nets, graphics, models, attributes, the other field), except that field angles are compared modulo 360°. P3 showed a no-op write-back reads back identical, so this strict comparison gives no false alarms.
-   - A difference or a failed readback is `ipc_outcome_unknown` with `board_state: "committed"`, `retry_safe: false` and `kicad_version`; never success. There is no automatic undo; one Ctrl+Z reverts the batch.
+   - Then the board text is saved again (`save_document_to_string_in`) and every touched footprint must serialise exactly as in the pre-check snapshot, apart from the edited `property` clauses. This catches state the API does not carry (as `component_classes` and `units` in P3), including a blocked clause added between pre-check and commit.
+   - A difference or a failed readback is `ipc_outcome_unknown` with `board_state: "committed"` and `retry_safe: false`; never success. There is no automatic undo; one Ctrl+Z reverts the batch.
    - A late or lost KiCad reply is handled by `run_commit_recovering_in` (`ipc_batch_recovered` or `ipc_outcome_unknown`).
-6. **Cost:** KiCad serialises the board twice per call (loss diagnostics and recovery snapshot). Acceptable for boards of this size.
+6. **Cost:** KiCad serialises the board three times per call (loss diagnostics, recovery snapshot, post-commit check). Acceptable for boards of this size.
 
 ## 5. Code
 
@@ -124,12 +125,13 @@ A stateful KiCad double (on top of `board_mock`) counts `BeginCommit`/`EndCommit
 
 - Parsing: mixed axes and every property; every invalid request (axis conflict, empty edit, duplicate pair, unknown key, non-finite or out-of-range numbers, bad layer, `REF**`).
 - Planning: positions, angles, sizes and layers; unchanged entries; all refusals of one batch collected; positions outside the board range.
-- `field_edit_loss_diagnostics` blocks exactly `component_classes`, `units`, `point`, `variant(s)` and not groups; `footprint_difference` is exact except for full turns.
-- Handler: a batch of ten is one commit and reports the readback; `dry_run` and no-op batches never commit; refusals write nothing; a footprint changed before the commit drops it (`stale_target`); a differing readback is `ipc_outcome_unknown` with `board_state: "committed"`; `visible` needs KiCad 9.0.1; a board KiCad does not hold is refused without touching the file.
+- Planning treats −90° and 270° as the same angle (no commit for a full turn).
+- `field_edit_loss_diagnostics` blocks exactly `component_classes`, `units`, `point`, `variant(s)` and not groups; `footprint_difference` is exact except for full turns; `file_difference` ignores only the edited fields and reports a changed or lost clause and a missing footprint.
+- Handler: a batch of ten is one commit and reports the readback; `dry_run` and no-op batches never commit; a mixed batch sends only the changed entries; both fields of one footprint go out as one item; refusals write nothing; a footprint moved or a field changed before the commit drops it (`stale_target`); a differing readback and a clause lost in the saved board text are `ipc_outcome_unknown` with `board_state: "committed"`; `visible` needs KiCad 9.0.1; a board KiCad does not hold is refused as `wrong_document`.
 
 Deviations from the planned test list:
 
-- The tests were written after the code, not before. To show they guard the behaviour, five checks were disabled one at a time (lock check, in-commit guard, readback comparison, component-class block, stroke limit); each mutation was caught, then reverted.
+- The tests were written after the code, not before. To show they guard the behaviour, six checks were disabled one at a time (lock check, in-commit guard, readback comparison, component-class block, stroke limit, saved-text comparison); each mutation was caught, then reverted.
 - A late KiCad reply (planned test 11) and a wrong active document (planned test 13) have no dedicated test here; both are handled and tested inside the existing `run_commit_recovering_in`.
 - A corrupted `UpdateItemsResponse` (planned test 9) is covered by the status/count/`ISC_OK` checks in `update_items_in_returning`.
 
@@ -169,3 +171,5 @@ Three review rounds by a separate subagent before implementation:
 - Round 1 (20 findings), main changes: toolset `placement` instead of the full `pcb_components`; readback after `EndCommit` (KiCad shows nothing inside the commit); error kinds `ipc_outcome_unknown`/`ipc_batch_recovered`; KIID plus guard between pre-check and commit; group block only if measured; `Field.visible` for visibility; `dry_run` and no-op handling; a stateful test double; bounds with a KiCad source.
 - Round 2 (N1–N7): one `plan_blocked` with per-entry codes; `FieldEditStale` → `stale_target`; a strict comparison instead of the pad counter from `pcb_sync`; measure the `UpdateItemsResponse` (P5); compare against KiCad's own "before" to avoid normalisation false alarms; version gate up front.
 - Round 3: no blocker; the version gate applies to the whole call and runs first.
+
+Code review of the pull request (AGENTS.md stage 6, separate subagent): no blocker. Fixed: post-commit comparison of the saved board text (the API readback cannot see file-only clauses); tests for both fields of one footprint, a field changed before the commit, a mixed batch and the closed-board error kind; `changed` compares angles modulo 360°; minimum thickness 0.001 mm; a missing item in the `UpdateItems` result is an error; the placement purpose line. Kept as in the rest of the repository: a dropped commit after a non-OK item status is reported as `editor_unavailable`, and a failed pre-check read as `ipc_outcome_unknown` (shared classification). The live acceptance was repeated after the fixes with the same results.

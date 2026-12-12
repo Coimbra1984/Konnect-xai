@@ -264,10 +264,10 @@ fn parse_edit(index: usize, value: &Value) -> Result<FieldEdit, CallToolResult> 
         height_mm: size("height_mm")?,
         width_mm: size("width_mm")?,
         thickness_mm: match number("thickness_mm")? {
-            Some(v) if v <= 0.0 || v > TEXT_MAX_MM => {
+            Some(v) if !(TEXT_MIN_MM..=TEXT_MAX_MM).contains(&v) => {
                 return Err(invalid_arg(
                     &key("thickness_mm"),
-                    &format!("must be greater than 0 and at most {TEXT_MAX_MM} mm"),
+                    &format!("must be between {TEXT_MIN_MM} and {TEXT_MAX_MM} mm"),
                 ))
             }
             other => other,
@@ -514,7 +514,7 @@ fn plan_edits(
                 kind: edit.kind,
                 kiid: kiid.to_string(),
                 guard: guard(footprint),
-                changed: &after != before,
+                changed: field_with_normalized_angle(&after) != field_with_normalized_angle(before),
                 before: before.clone(),
                 after,
             });
@@ -679,20 +679,89 @@ pub(crate) fn field_edit_loss_diagnostics(
 
 // ─── Readback comparison (pure) ───────────────────────────────────────────────
 
+fn field_with_normalized_angle(field: &Field) -> Field {
+    let mut field = field.clone();
+    if let Some(angle) = field
+        .text
+        .as_mut()
+        .and_then(|t| t.text.as_mut())
+        .and_then(|t| t.attributes.as_mut())
+        .and_then(|a| a.angle.as_mut())
+    {
+        angle.value_degrees = normalize_angle(angle.value_degrees);
+    }
+    field
+}
+
 fn with_normalized_field_angles(mut footprint: FootprintInstance) -> FootprintInstance {
     for kind in [FieldKind::Reference, FieldKind::Value] {
-        if let Some(angle) = kind
-            .slot(&mut footprint)
-            .as_mut()
-            .and_then(|f| f.text.as_mut())
-            .and_then(|t| t.text.as_mut())
-            .and_then(|t| t.attributes.as_mut())
-            .and_then(|a| a.angle.as_mut())
-        {
-            angle.value_degrees = normalize_angle(angle.value_degrees);
+        let slot = kind.slot(&mut footprint);
+        if let Some(field) = slot.as_ref() {
+            *slot = Some(field_with_normalized_angle(field));
         }
     }
     footprint
+}
+
+/// `None` when every footprint in `edited` (KIID → names of the fields
+/// written) serialises exactly as before the commit, apart from the edited
+/// `property` clauses. This sees state KiCad's API does not carry, such as
+/// clauses a write-back could drop.
+fn file_difference(
+    before: &str,
+    after: &str,
+    edited: &BTreeMap<String, Vec<&'static str>>,
+) -> Option<String> {
+    use konnect_sexp::SexpNode;
+    let parse = |source: &str| {
+        konnect_sexp::parse_sexp(source)
+            .map_err(|e| format!("the saved board text could not be parsed: {e}"))
+    };
+    let (before, after) = match (parse(before), parse(after)) {
+        (Ok(b), Ok(a)) => (b, a),
+        (Err(e), _) | (_, Err(e)) => return Some(e),
+    };
+    fn by_id<'a>(root: &'a SexpNode, id: &str) -> Option<&'a SexpNode> {
+        root.find_all("footprint")
+            .into_iter()
+            .find(|fp| fp.find_str("uuid").or_else(|| fp.find_str("tstamp")) == Some(id))
+    }
+    fn kept<'a>(footprint: &'a SexpNode, fields: &[&str]) -> Vec<&'a SexpNode> {
+        footprint
+            .children()
+            .unwrap_or_default()
+            .iter()
+            .filter(|clause| {
+                !(clause.head() == Some("property")
+                    && clause
+                        .get(1)
+                        .and_then(SexpNode::as_str)
+                        .is_some_and(|name| fields.contains(&name)))
+            })
+            .collect()
+    }
+    for (id, fields) in edited {
+        let (Some(was), Some(is)) = (by_id(&before, id), by_id(&after, id)) else {
+            return Some(format!(
+                "footprint {id} is missing from the saved board text"
+            ));
+        };
+        let (was, is) = (kept(was, fields), kept(is, fields));
+        if was.len() != is.len() {
+            return Some(format!(
+                "footprint {id} has {} clauses in the saved board text, {} before",
+                is.len(),
+                was.len()
+            ));
+        }
+        if let Some(clause) = was.iter().zip(&is).find(|(x, y)| x != y).map(|(x, _)| x) {
+            return Some(format!(
+                "footprint {id}: its '{}' clause changed in the saved board text",
+                clause.head().unwrap_or("?")
+            ));
+        }
+    }
+    None
 }
 
 /// `None` when `actual` is exactly `expected`, field angles taken mod 360;
@@ -856,10 +925,29 @@ fn run_live(
         }
     };
 
-    match verify_commit(client, &document, &before, &planned) {
-        Ok(after) => Ok(LiveOutcome::Applied { planned, after }),
-        Err(reason) => Ok(LiveOutcome::Unverified { reason }),
+    let after = match verify_commit(client, &document, &before, &planned) {
+        Ok(after) => after,
+        Err(reason) => return Ok(LiveOutcome::Unverified { reason }),
+    };
+    let mut edited: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
+    for plan in planned.iter().filter(|p| p.changed) {
+        edited
+            .entry(plan.kiid.clone())
+            .or_default()
+            .push(plan.kind.name());
     }
+    let saved = match client.save_document_to_string_in(document.clone()) {
+        Ok(saved) => saved,
+        Err(e) => {
+            return Ok(LiveOutcome::Unverified {
+                reason: format!("the post-commit board text could not be read: {e:#}"),
+            })
+        }
+    };
+    if let Some(reason) = file_difference(&source, &saved, &edited) {
+        return Ok(LiveOutcome::Unverified { reason });
+    }
+    Ok(LiveOutcome::Applied { planned, after })
 }
 
 /// Inside the commit: re-read, prove nothing moved since the preflight,
@@ -905,7 +993,9 @@ fn commit_edits(
         .collect();
     let returned = client.update_items_in_returning(document.clone(), items)?;
     for (id, item) in ids.iter().zip(returned) {
-        let Some(item) = item else { continue };
+        let item = item.ok_or_else(|| {
+            anyhow::anyhow!("KiCad acknowledged the update of {id} without the item")
+        })?;
         let echoed = FootprintInstance::decode(item.value.as_slice())
             .map_err(|e| anyhow::anyhow!("KiCad acknowledged an undecodable footprint: {e}"))?;
         anyhow::ensure!(

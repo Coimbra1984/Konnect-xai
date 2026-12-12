@@ -195,6 +195,10 @@ fn parse_refuses_invalid_requests() {
             "thickness_mm",
         ),
         (
+            json!({"reference": "R5", "field": "Value", "thickness_mm": 1e-7}),
+            "thickness_mm",
+        ),
+        (
             json!({"reference": "R5", "field": "Value", "x": 1e12}),
             "edits[0].x",
         ),
@@ -277,6 +281,32 @@ fn plan_marks_an_edit_that_changes_nothing() {
     same.visible = Some(true);
     let planned = plan_edits(&board, &BTreeMap::new(), &[same]).unwrap();
     assert!(!planned[0].changed);
+}
+
+#[test]
+fn plan_treats_a_full_turn_as_no_change() {
+    let mut board = vec![footprint("R5", true, 140)];
+    let angle = board[0]
+        .reference_field
+        .as_mut()
+        .unwrap()
+        .text
+        .as_mut()
+        .unwrap()
+        .text
+        .as_mut()
+        .unwrap()
+        .attributes
+        .as_mut()
+        .unwrap()
+        .angle
+        .as_mut()
+        .unwrap();
+    angle.value_degrees = -90.0;
+    let mut turn = edit("R5", FieldKind::Reference);
+    turn.rotation = Some(270.0);
+    let planned = plan_edits(&board, &BTreeMap::new(), &[turn]).unwrap();
+    assert!(!planned[0].changed, "-90 and 270 are the same angle");
 }
 
 #[test]
@@ -442,6 +472,37 @@ fn difference_is_exact_except_for_full_turns() {
         .contains("1 expected, 0 read back"));
 }
 
+#[test]
+fn file_difference_ignores_only_the_edited_fields() {
+    let fp = |reference_at: &str, value_at: &str, extra: &str| {
+        format!(
+            "(kicad_pcb (version 20260206)\n  (footprint \"lib:R\" (layer \"B.Cu\") (uuid \"R1-id\")\n    \
+             (property \"Reference\" \"R1\" (at {reference_at}))\n    \
+             (property \"Value\" \"10k\" (at {value_at})) {extra}))\n"
+        )
+    };
+    let before = fp("0 1.65 180", "0 -1.65 180", "(attr smd)");
+    let edited = BTreeMap::from([("R1-id".to_string(), vec!["Reference"])]);
+
+    let moved = fp("-2 1.65 180", "0 -1.65 180", "(attr smd)");
+    assert_eq!(file_difference(&before, &moved, &edited), None);
+
+    let value_moved = fp("-2 1.65 180", "1 -1.65 180", "(attr smd)");
+    assert!(file_difference(&before, &value_moved, &edited)
+        .unwrap()
+        .contains("'property'"));
+
+    let clause_lost = fp("-2 1.65 180", "0 -1.65 180", "");
+    assert!(file_difference(&before, &clause_lost, &edited)
+        .unwrap()
+        .contains("clauses"));
+
+    let gone = "(kicad_pcb (version 20260206))";
+    assert!(file_difference(&before, gone, &edited)
+        .unwrap()
+        .contains("missing"));
+}
+
 // ─── Handler against a KiCad double with state ────────────────────────────────
 
 type Hook = Box<dyn FnMut(usize, &mut Vec<FootprintInstance>) + Send>;
@@ -456,6 +517,8 @@ struct Held {
     get_items: usize,
     version: (u32, u32, u32),
     saved: String,
+    /// Becomes `saved` when a commit is pushed.
+    saved_after_commit: Option<String>,
     /// Runs before answering the n-th GetItems (1-based).
     on_get_items: Option<Hook>,
     /// Corrupts what KiCad stores from an update.
@@ -474,6 +537,7 @@ impl Held {
             .collect();
         Self {
             saved: board_text(&pairs),
+            saved_after_commit: None,
             footprints,
             snapshot: None,
             commands: Vec::new(),
@@ -573,6 +637,8 @@ fn scene(held: Held) -> Scene {
                     if let Some(snapshot) = state.snapshot.take() {
                         state.footprints = snapshot;
                     }
+                } else if let Some(saved) = state.saved_after_commit.take() {
+                    state.saved = saved;
                 }
                 konnect_ipc::builders::pack_any(
                     &cc::EndCommitResponse {},
@@ -806,6 +872,103 @@ async fn a_readback_that_differs_is_an_uncertain_committed_outcome() {
 }
 
 #[tokio::test]
+async fn both_fields_of_one_footprint_go_out_in_one_item() {
+    let scene = scene(Held::new(ten_resistors()));
+    let result = scene
+        .call(
+            json!([
+                { "reference": "R3", "field": "Reference", "dx": 1 },
+                { "reference": "R3", "field": "Value", "visible": true, "dy": -1 }
+            ]),
+            false,
+        )
+        .await;
+    assert!(!result.is_error, "{:?}", result.content);
+    assert_eq!(body(&result)["changed"], 2);
+    assert_eq!(scene.held().updated, [1], "one footprint, one item");
+    let r3 = scene.footprint("R3");
+    assert_eq!(
+        position(r3.reference_field.as_ref().unwrap()),
+        (31 * MM, 51_650_000)
+    );
+    let value = r3.value_field.as_ref().unwrap();
+    assert!(value.visible);
+    assert_eq!(position(value), (30 * MM, 47_350_000));
+}
+
+#[tokio::test]
+async fn a_field_changed_before_the_commit_drops_it() {
+    let mut held = Held::new(ten_resistors());
+    held.on_get_items = Some(Box::new(|n, footprints| {
+        if n == 2 {
+            footprints[2].value_field.as_mut().unwrap().visible = true;
+        }
+    }));
+    let scene = scene(held);
+    let result = scene
+        .call(
+            json!([{ "reference": "R3", "field": "Value", "dx": 1 }]),
+            false,
+        )
+        .await;
+    assert_eq!(extract_error_kind(&result).as_deref(), Some("stale_target"));
+    assert!(format!("{:?}", result.content).contains("Value field was changed"));
+    let held = scene.held();
+    assert!(held.updated.is_empty(), "nothing was sent");
+    assert_eq!(held.end_actions, [cc::CommitAction::CmaDrop as i32]);
+}
+
+#[tokio::test]
+async fn a_mixed_batch_writes_only_the_changed_entries() {
+    let scene = scene(Held::new(ten_resistors()));
+    let result = scene
+        .call(
+            json!([
+                { "reference": "R1", "field": "Reference", "dx": 1 },
+                { "reference": "R2", "field": "Value", "visible": false }
+            ]),
+            false,
+        )
+        .await;
+    assert!(!result.is_error, "{:?}", result.content);
+    let body = body(&result);
+    assert_eq!(body["changed"], 1);
+    assert_eq!(body["edits"][0]["changed"], true);
+    assert_eq!(body["edits"][1]["changed"], false);
+    assert_eq!(body["edits"][1]["after"]["visible"], false);
+    assert_eq!(scene.held().updated, [1], "R2 is not sent");
+}
+
+#[tokio::test]
+async fn a_clause_lost_in_the_saved_board_is_an_uncertain_committed_outcome() {
+    let mut held = Held::new(ten_resistors());
+    let ids: Vec<String> = (1..=10).map(|n| format!("R{n}-id")).collect();
+    let pairs: Vec<(&str, &str)> = ids.iter().map(|id| (id.as_str(), "(attr smd)")).collect();
+    held.saved = board_text(&pairs);
+    let mut lost = pairs.clone();
+    lost[2].1 = "";
+    held.saved_after_commit = Some(board_text(&lost));
+    let scene = scene(held);
+    let result = scene
+        .call(
+            json!([{ "reference": "R3", "field": "Reference", "dx": 1 }]),
+            false,
+        )
+        .await;
+    assert_eq!(
+        extract_error_kind(&result).as_deref(),
+        Some("ipc_outcome_unknown"),
+        "{:?}",
+        result.content
+    );
+    let text = format!("{:?}", result.content);
+    assert!(
+        text.contains("committed") && text.contains("R3-id"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn visibility_needs_kicad_9_0_1() {
     let mut held = Held::new(ten_resistors());
     held.version = (9, 0, 0);
@@ -840,6 +1003,11 @@ async fn a_board_kicad_does_not_hold_is_refused_without_touching_the_file() {
     )
     .await
     .unwrap();
-    assert!(result.is_error);
+    assert_eq!(
+        extract_error_kind(&result).as_deref(),
+        Some("wrong_document"),
+        "{:?}",
+        result.content
+    );
     assert_eq!(std::fs::read_to_string(&board).unwrap(), "(kicad_pcb)");
 }

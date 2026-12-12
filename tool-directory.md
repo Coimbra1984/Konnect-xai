@@ -306,7 +306,7 @@ and Windows servers do not.
 | `route_differential_pair` | Route a differential pair (two parallel traces with a specified gap). |
 
 ### `placement` · 6 tools
-**Purpose:** Placement quality and automation — score, plan decoupling rows, plan BGA fanouts; every plan reports its own before/after score.
+**Purpose:** Placement quality and automation — score, plan decoupling rows, plan BGA fanouts (every plan reports its own before/after score); move, rotate, resize or hide a placed footprint's Reference/Value text.
 **Source:** [`crates/konnect-core/src/tools/placement.rs`](crates/konnect-core/src/tools/placement.rs), [`crates/konnect-core/src/tools/footprint_fields.rs`](crates/konnect-core/src/tools/footprint_fields.rs)
 
 | Tool | Description |
