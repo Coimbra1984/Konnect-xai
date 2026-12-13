@@ -174,8 +174,9 @@ fn parse_refuses_invalid_requests() {
             json!({"reference": "", "field": "Reference", "dx": 1}),
             "reference",
         ),
+        (json!({"reference": "R5", "field": "", "dx": 1}), "field"),
         (
-            json!({"reference": "R5", "field": "Datasheet", "dx": 1}),
+            json!({"reference": "R5", "field": " MPN", "dx": 1}),
             "field",
         ),
         (
@@ -482,7 +483,7 @@ fn file_difference_ignores_only_the_edited_fields() {
         )
     };
     let before = fp("0 1.65 180", "0 -1.65 180", "(attr smd)");
-    let edited = BTreeMap::from([("R1-id".to_string(), vec!["Reference"])]);
+    let edited = BTreeMap::from([("R1-id".to_string(), vec!["Reference".to_string()])]);
 
     let moved = fp("-2 1.65 180", "0 -1.65 180", "(attr smd)");
     assert_eq!(file_difference(&before, &moved, &edited), None);
@@ -989,7 +990,7 @@ async fn visibility_needs_kicad_9_0_1() {
 }
 
 #[tokio::test]
-async fn a_board_kicad_does_not_hold_is_refused_without_touching_the_file() {
+async fn a_board_kicad_does_not_hold_is_planned_against_its_saved_file() {
     let dir = tempfile::tempdir().unwrap();
     let board = dir.path().join("closed.kicad_pcb");
     std::fs::write(&board, "(kicad_pcb)").unwrap();
@@ -1005,9 +1006,258 @@ async fn a_board_kicad_does_not_hold_is_refused_without_touching_the_file() {
     .unwrap();
     assert_eq!(
         extract_error_kind(&result).as_deref(),
-        Some("wrong_document"),
+        Some("plan_blocked"),
+        "{:?}",
+        result.content
+    );
+    assert!(
+        format!("{:?}", result.content).contains("missing_footprint"),
         "{:?}",
         result.content
     );
     assert_eq!(std::fs::read_to_string(&board).unwrap(), "(kicad_pcb)");
+}
+
+// ─── User fields, Datasheet and Description (footprint-field-text-ext.md) ─────
+
+fn with_user_field(mut fp: FootprintInstance, name: &str, text: &str) -> FootprintInstance {
+    let (x, y) = position(fp.reference_field.as_ref().unwrap());
+    let layer = BoardLayer::try_from(
+        fp.reference_field
+            .as_ref()
+            .unwrap()
+            .text
+            .as_ref()
+            .unwrap()
+            .layer,
+    )
+    .unwrap();
+    let mut field = text_field(0, name, text, layer, x, y + 2 * MM);
+    field.visible = false;
+    fp.definition
+        .as_mut()
+        .unwrap()
+        .items
+        .push(konnect_ipc::builders::pack_any(&field, FIELD_TYPE));
+    fp
+}
+
+fn user_field(fp: &FootprintInstance, name: &str) -> Field {
+    let found = FieldKind::user_items(fp, name);
+    assert_eq!(found.len(), 1, "exactly one {name} field");
+    found[0].1.clone()
+}
+
+fn board_with_mpn() -> Vec<FootprintInstance> {
+    let mut board = ten_resistors();
+    board[4] = with_user_field(board[4].clone(), "MPN", "RC0603");
+    board
+}
+
+#[tokio::test]
+async fn a_user_field_is_moved_and_shown_in_place() {
+    let scene = scene(Held::new(board_with_mpn()));
+    let before = scene.footprint("R5");
+    let result = scene
+        .call(
+            json!([{ "reference": "R5", "field": "MPN", "dx": 1, "visible": true }]),
+            false,
+        )
+        .await;
+    assert!(!result.is_error, "{:?}", result.content);
+    assert_eq!(body(&result)["changed"], 1);
+    assert_eq!(scene.held().updated, [1]);
+    let after = scene.footprint("R5");
+    let mpn = user_field(&after, "MPN");
+    assert!(mpn.visible);
+    assert_eq!(position(&mpn), (51 * MM, 53_650_000));
+    let items = |fp: &FootprintInstance| fp.definition.as_ref().unwrap().items.len();
+    assert_eq!(items(&after), items(&before), "no item added or dropped");
+    assert_eq!(after.reference_field, before.reference_field);
+    assert_eq!(after.value_field, before.value_field);
+}
+
+#[tokio::test]
+async fn a_reference_edit_keeps_the_user_fields_of_its_footprint() {
+    let scene = scene(Held::new(board_with_mpn()));
+    let before = user_field(&scene.footprint("R5"), "MPN");
+    let result = scene
+        .call(
+            json!([{ "reference": "R5", "field": "Reference", "dy": 1 }]),
+            false,
+        )
+        .await;
+    assert!(!result.is_error, "{:?}", result.content);
+    assert_eq!(user_field(&scene.footprint("R5"), "MPN"), before);
+}
+
+#[tokio::test]
+async fn a_missing_or_doubled_user_field_is_refused() {
+    let mut board = board_with_mpn();
+    board[5] = with_user_field(board[5].clone(), "MPN", "a");
+    board[5] = with_user_field(board[5].clone(), "MPN", "b");
+    let scene = scene(Held::new(board));
+    let result = scene
+        .call(
+            json!([
+                { "reference": "R1", "field": "MPN", "dx": 1 },
+                { "reference": "R6", "field": "MPN", "dx": 1 }
+            ]),
+            false,
+        )
+        .await;
+    assert_eq!(extract_error_kind(&result).as_deref(), Some("plan_blocked"));
+    let text = format!("{:?}", result.content);
+    assert!(text.contains("missing_field"), "{text}");
+    assert!(text.contains("ambiguous_field"), "{text}");
+    assert!(scene.held().updated.is_empty());
+}
+
+#[tokio::test]
+async fn a_user_field_renamed_before_the_commit_drops_it() {
+    let mut held = Held::new(board_with_mpn());
+    held.on_get_items = Some(Box::new(|n, footprints| {
+        if n == 2 {
+            let items = &mut footprints[4].definition.as_mut().unwrap().items;
+            let last = items.last_mut().unwrap();
+            let mut field = Field::decode(last.value.as_slice()).unwrap();
+            field.name = "MPN2".into();
+            *last = konnect_ipc::builders::pack_any(&field, FIELD_TYPE);
+        }
+    }));
+    let scene = scene(held);
+    let result = scene
+        .call(
+            json!([{ "reference": "R5", "field": "MPN", "dx": 1 }]),
+            false,
+        )
+        .await;
+    assert_eq!(
+        extract_error_kind(&result).as_deref(),
+        Some("stale_target"),
+        "{:?}",
+        result.content
+    );
+    let held = scene.held();
+    assert!(held.updated.is_empty(), "nothing was sent");
+    assert_eq!(held.end_actions, [cc::CommitAction::CmaDrop as i32]);
+}
+
+#[tokio::test]
+async fn datasheet_and_description_are_edited_in_their_slots() {
+    let mut board = ten_resistors();
+    let (x, y) = (20 * MM, 50 * MM);
+    let mut datasheet = text_field(3, "Datasheet", "", BoardLayer::BlBFab, x, y);
+    datasheet.visible = false;
+    let mut description = text_field(4, "Description", "", BoardLayer::BlBFab, x, y);
+    description.visible = false;
+    board[1].datasheet_field = Some(datasheet);
+    board[1].description_field = Some(description);
+    let scene = scene(Held::new(board));
+    let result = scene
+        .call(
+            json!([
+                { "reference": "R2", "field": "Datasheet", "dx": 2 },
+                { "reference": "R2", "field": "Description", "visible": true, "dy": 1 }
+            ]),
+            false,
+        )
+        .await;
+    assert!(!result.is_error, "{:?}", result.content);
+    assert_eq!(body(&result)["changed"], 2);
+    let r2 = scene.footprint("R2");
+    assert_eq!(position(r2.datasheet_field.as_ref().unwrap()), (22 * MM, y));
+    let description = r2.description_field.as_ref().unwrap();
+    assert!(description.visible);
+    assert_eq!(position(description), (x, 51 * MM));
+}
+
+#[tokio::test]
+async fn user_fields_need_kicad_10_0_8() {
+    let mut held = Held::new(board_with_mpn());
+    held.version = (10, 0, 7);
+    let scene = scene(held);
+    let result = scene
+        .call(
+            json!([{ "reference": "R5", "field": "MPN", "dx": 1 }]),
+            false,
+        )
+        .await;
+    assert_eq!(
+        extract_error_kind(&result).as_deref(),
+        Some("unsupported_capability"),
+        "{:?}",
+        result.content
+    );
+    let text = format!("{:?}", result.content);
+    assert!(text.contains("user_fields"), "{text}");
+    let held = scene.held();
+    assert_eq!(held.count("GetItems"), 0);
+    assert!(held.updated.is_empty());
+}
+
+#[tokio::test]
+async fn a_readback_that_lost_a_user_field_is_an_uncertain_committed_outcome() {
+    let mut held = Held::new(board_with_mpn());
+    held.on_update = Some(Box::new(|stored| {
+        stored
+            .definition
+            .as_mut()
+            .unwrap()
+            .items
+            .retain(|item| !konnect_ipc::builders::any_is(item, FIELD_TYPE));
+    }));
+    let scene = scene(held);
+    let result = scene
+        .call(
+            json!([{ "reference": "R5", "field": "Reference", "dx": 1 }]),
+            false,
+        )
+        .await;
+    assert_eq!(
+        extract_error_kind(&result).as_deref(),
+        Some("ipc_outcome_unknown"),
+        "{:?}",
+        result.content
+    );
+    assert!(format!("{:?}", result.content).contains("committed"));
+}
+
+#[tokio::test]
+async fn a_kicad_serving_no_board_editor_is_refused_without_touching_the_file() {
+    use konnect_ipc::gen::kiapi::common as kc;
+    for status in [
+        kc::ApiStatusCode::AsUnhandled,
+        kc::ApiStatusCode::AsUnimplemented,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("fields.kicad_pcb");
+        let saved = include_str!("../../tests/fixtures/footprint_fields_kicad10_0_8.kicad_pcb");
+        std::fs::write(&board, saved).unwrap();
+        let server = crate::test_support::MockIpcServer::spawn("serving-no-board", move |_| {
+            kc::ApiResponse {
+                status: Some(kc::ApiResponseStatus {
+                    status: status as i32,
+                    error_message: "project manager only".into(),
+                }),
+                header: None,
+                message: None,
+            }
+        });
+        let ctx = board_mock::ctx_talking_to(server.address().to_string());
+        let result = handle_edit_footprint_fields(
+            &json!({ "board": board.to_string_lossy(),
+                     "edits": [{ "reference": "R5", "field": "Reference", "dx": 1 }] }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            extract_error_kind(&result).as_deref(),
+            Some("editor_unavailable"),
+            "{status:?}: {:?}",
+            result.content
+        );
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), saved);
+    }
 }

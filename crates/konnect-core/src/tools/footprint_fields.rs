@@ -1,7 +1,9 @@
-//! Live edits to the Reference and Value fields of placed footprints (#37).
+//! Edits to the fields of placed footprints (#37): live over IPC, or on the
+//! saved board when KiCad does not hold it (`footprint_fields_file.rs`).
 //!
 //! Design and the KiCad 10.0.8 measurements behind it:
-//! `docs/plans/footprint-field-text.md`. In short:
+//! `docs/plans/footprint-field-text.md` and
+//! `docs/plans/footprint-field-text-ext.md`. In short, live:
 //!
 //! - Only the instance field of a `FootprintInstance` is written. KiCad 10.0.8
 //!   never reports a definition field, and a change there has no effect.
@@ -17,11 +19,9 @@
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
-use crate::tools::{
-    get_path, invalid_arg, ipc_recovered_result, ipc_target_error_result, ipc_uncertain_result,
-    with_bound_board_ipc_classified, BoardAccess, BoardBinding, ToolContext, ToolDef,
-    KICAD_BOARD_MAX_MM,
-};
+use crate::tools::live_board::{self, LiveBoard};
+use crate::tools::pcb_board::{board_write_route, BoardWrite, NoLiveBoard};
+use crate::tools::{get_path, invalid_arg, BoardAccess, ToolContext, ToolDef, KICAD_BOARD_MAX_MM};
 use kiapi::board::types::{BoardLayer, Field, FootprintInstance};
 use konnect_ipc::gen::kiapi;
 use prost::Message;
@@ -44,6 +44,11 @@ const MAX_STROKE_RATIO: f64 = 0.25;
 
 /// `Field.visible` exists since KiCad 9.0.1; older builds ignore it.
 const FIELD_VISIBLE_MIN_KICAD: (u32, u32, u32) = (9, 0, 1);
+
+/// User fields over IPC were measured on KiCad 10.0.8 only
+/// (`docs/plans/footprint-field-text-ext.md` §1a); older builds are refused
+/// on the live path rather than trusted unmeasured.
+const USER_FIELD_MIN_KICAD: (u32, u32, u32) = (10, 0, 8);
 
 const EDIT_KEYS: &[&str] = &[
     "reference",
@@ -76,15 +81,19 @@ const CHANGE_KEYS: &[&str] = &[
 pub(crate) fn tool() -> ToolDef {
     tool!(
         "edit_footprint_fields",
-        "Move, rotate, resize, hide or re-layer the Reference and Value text of placed footprints \
-         without moving the footprints, e.g. to clear silk_overlap / silk_over_copper DRC \
-         warnings. Requires the board open in KiCad; the saved file is never edited. The whole \
-         batch is one KiCad undo step. Coordinates are absolute board millimetres; 'rotation' is \
-         the absolute text angle as KiCad stores it. 'layer' may only be the silkscreen or \
-         fabrication layer of the footprint's own side. Locked footprints and footprints with a \
-         component class or a units block (which KiCad's API would drop) are refused, and any \
-         refusal leaves the board untouched. Results come from a fresh read of the board after \
-         the commit. Use dry_run to see the computed result first.",
+        "Move, rotate, resize, hide or re-layer the text of placed footprints' fields \
+         (Reference, Value, Datasheet, Description or a user field by name) without moving the \
+         footprints, e.g. to clear silk_overlap / silk_over_copper / silk_edge_clearance DRC \
+         warnings. With the board open in KiCad the whole batch is one KiCad undo step and the \
+         result comes from a fresh read after the commit ('source': 'ipc'). When KiCad does not \
+         hold the board and the saved file is safe to edit, the saved file is edited directly in \
+         one atomic write ('source': 'file', with 'fallback_reason'); reload it in KiCad \
+         afterwards. Coordinates are absolute board millimetres (within 1 nm on the file path); \
+         'rotation' is the absolute text angle as KiCad stores it. 'layer' may only be the \
+         silkscreen or fabrication layer of the footprint's own side. Locked footprints and, \
+         live, footprints with a component class or a units block (which KiCad's API would \
+         drop) are refused, and any refusal leaves the board untouched. Use dry_run to see the \
+         computed result first.",
         json!({
             "type": "object",
             "properties": {
@@ -101,7 +110,7 @@ pub(crate) fn tool() -> ToolDef {
                         "type": "object",
                         "properties": {
                             "reference": { "type": "string", "description": "Footprint reference, e.g. 'R5'" },
-                            "field": { "type": "string", "enum": ["Reference", "Value"] },
+                            "field": { "type": "string", "minLength": 1, "description": "Reference, Value, Datasheet, Description, or the exact name of a user field" },
                             "x": { "type": "number", "description": "Absolute board X in mm (not with dx)" },
                             "y": { "type": "number", "description": "Absolute board Y in mm (not with dy)" },
                             "dx": { "type": "number", "description": "Move along X by this many mm (not with x)" },
@@ -122,37 +131,145 @@ pub(crate) fn tool() -> ToolDef {
         }),
         |args, ctx| async move { handle_edit_footprint_fields(args, ctx).await }
     )
-    .with_board_access(BoardAccess::LiveOnly)
+    .with_board_access(BoardAccess::LivePreferredWithFallback)
 }
 
 // ─── Request ──────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+const FIELD_TYPE: &str = "kiapi.board.types.Field";
+
+/// A footprint field by name: one of KiCad's four mandatory fields, carried
+/// as instance fields over IPC, or a user field, carried as a `Field` item in
+/// `definition.items` and identified by its name (KiCad 10.0.8 reports
+/// `FieldId` 0 for every user field).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum FieldKind {
     Reference,
     Value,
+    Datasheet,
+    Description,
+    User(String),
+}
+
+/// What [`FieldKind::lookup`] found on a footprint.
+#[derive(Clone, Debug, PartialEq)]
+enum FieldLookup {
+    Found(Box<Field>),
+    Missing,
+    Ambiguous(usize),
 }
 
 impl FieldKind {
-    fn name(self) -> &'static str {
+    fn parse(name: &str) -> Self {
+        match name {
+            "Reference" => Self::Reference,
+            "Value" => Self::Value,
+            "Datasheet" => Self::Datasheet,
+            "Description" => Self::Description,
+            other => Self::User(other.to_string()),
+        }
+    }
+
+    fn name(&self) -> &str {
         match self {
             Self::Reference => "Reference",
             Self::Value => "Value",
+            Self::Datasheet => "Datasheet",
+            Self::Description => "Description",
+            Self::User(name) => name,
         }
     }
 
-    fn of(self, footprint: &FootprintInstance) -> Option<&Field> {
+    fn mandatory_slot<'a>(
+        &self,
+        footprint: &'a mut FootprintInstance,
+    ) -> Option<&'a mut Option<Field>> {
         match self {
+            Self::Reference => Some(&mut footprint.reference_field),
+            Self::Value => Some(&mut footprint.value_field),
+            Self::Datasheet => Some(&mut footprint.datasheet_field),
+            Self::Description => Some(&mut footprint.description_field),
+            Self::User(_) => None,
+        }
+    }
+
+    /// Decoded user-field items of `footprint` named `name`, with their index.
+    fn user_items(footprint: &FootprintInstance, name: &str) -> Vec<(usize, Field)> {
+        footprint
+            .definition
+            .as_ref()
+            .map(|d| {
+                d.items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| konnect_ipc::builders::any_is(item, FIELD_TYPE))
+                    .filter_map(|(index, item)| {
+                        Field::decode(item.value.as_slice())
+                            .ok()
+                            .filter(|f| f.name == name)
+                            .map(|f| (index, f))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn lookup(&self, footprint: &FootprintInstance) -> FieldLookup {
+        let has_text = |f: &Field| f.text.as_ref().and_then(|t| t.text.as_ref()).is_some();
+        let mandatory = match self {
             Self::Reference => footprint.reference_field.as_ref(),
             Self::Value => footprint.value_field.as_ref(),
+            Self::Datasheet => footprint.datasheet_field.as_ref(),
+            Self::Description => footprint.description_field.as_ref(),
+            Self::User(name) => {
+                let mut found = Self::user_items(footprint, name);
+                return match found.len() {
+                    0 => FieldLookup::Missing,
+                    1 => {
+                        let (_, field) = found.remove(0);
+                        if has_text(&field) {
+                            FieldLookup::Found(Box::new(field))
+                        } else {
+                            FieldLookup::Missing
+                        }
+                    }
+                    n => FieldLookup::Ambiguous(n),
+                };
+            }
+        };
+        match mandatory {
+            Some(field) if has_text(field) => FieldLookup::Found(Box::new(field.clone())),
+            _ => FieldLookup::Missing,
         }
     }
 
-    fn slot(self, footprint: &mut FootprintInstance) -> &mut Option<Field> {
-        match self {
-            Self::Reference => &mut footprint.reference_field,
-            Self::Value => &mut footprint.value_field,
+    /// Put `field` in place of the field it was planned from: the instance
+    /// field, or the one user-field item with the same name and text KIID.
+    fn put(&self, footprint: &mut FootprintInstance, field: Field) -> Result<(), String> {
+        if let Some(slot) = self.mandatory_slot(footprint) {
+            *slot = Some(field);
+            return Ok(());
         }
+        let text_id = field.text.as_ref().and_then(|t| t.id.clone());
+        let matches: Vec<usize> = Self::user_items(footprint, self.name())
+            .into_iter()
+            .filter(|(_, f)| f.text.as_ref().and_then(|t| t.id.clone()) == text_id)
+            .map(|(index, _)| index)
+            .collect();
+        let [index] = matches.as_slice() else {
+            return Err(format!(
+                "{} field items match the planned {} field",
+                matches.len(),
+                self.name()
+            ));
+        };
+        let items = &mut footprint
+            .definition
+            .as_mut()
+            .ok_or("the footprint has no definition")?
+            .items;
+        items[*index] = konnect_ipc::builders::pack_any(&field, FIELD_TYPE);
+        Ok(())
     }
 }
 
@@ -184,7 +301,7 @@ fn parse_edits(args: &Value) -> Result<Vec<FieldEdit>, CallToolResult> {
     let mut edits = Vec::with_capacity(values.len());
     for (index, value) in values.iter().enumerate() {
         let edit = parse_edit(index, value)?;
-        if !seen.insert((edit.reference.clone(), edit.kind)) {
+        if !seen.insert((edit.reference.clone(), edit.kind.clone())) {
             return Err(invalid_arg(
                 &format!("edits[{index}]"),
                 &format!(
@@ -217,9 +334,13 @@ fn parse_edit(index: usize, value: &Value) -> Result<FieldEdit, CallToolResult> 
             None => return Err(invalid_arg(&key("reference"), "missing or not a string")),
         };
     let kind = match object.get("field").and_then(Value::as_str) {
-        Some("Reference") => FieldKind::Reference,
-        Some("Value") => FieldKind::Value,
-        _ => return Err(invalid_arg(&key("field"), "must be 'Reference' or 'Value'")),
+        Some(name) if !name.trim().is_empty() && name.trim() == name => FieldKind::parse(name),
+        _ => {
+            return Err(invalid_arg(
+                &key("field"),
+                "must name a field: Reference, Value, Datasheet, Description or a user field",
+            ))
+        }
     };
     let number = |name: &str| -> Result<Option<f64>, CallToolResult> {
         match object.get(name) {
@@ -337,6 +458,19 @@ struct Guard {
     layer: i32,
     position: Option<kiapi::common::types::Vector2>,
     orientation: Option<f64>,
+}
+
+impl Guard {
+    /// The file path has no live footprint to guard; its revision is the
+    /// bytes it read.
+    fn none() -> Self {
+        Self {
+            locked: 0,
+            layer: 0,
+            position: None,
+            orientation: None,
+        }
+    }
 }
 
 fn guard(footprint: &FootprintInstance) -> Guard {
@@ -489,18 +623,24 @@ fn plan_edits(
                 }
             }
         }
-        let Some(before) = edit
-            .kind
-            .of(footprint)
-            .filter(|f| f.text.as_ref().and_then(|t| t.text.as_ref()).is_some())
-        else {
-            refusals.push(refuse(
-                "missing_field",
-                format!("KiCad reported no {} field text", edit.kind.name()),
-            ));
-            continue;
+        let before = match edit.kind.lookup(footprint) {
+            FieldLookup::Found(field) => *field,
+            FieldLookup::Missing => {
+                refusals.push(refuse(
+                    "missing_field",
+                    format!("the footprint has no {} field", edit.kind.name()),
+                ));
+                continue;
+            }
+            FieldLookup::Ambiguous(n) => {
+                refusals.push(refuse(
+                    "ambiguous_field",
+                    format!("the footprint has {n} fields named {}", edit.kind.name()),
+                ));
+                continue;
+            }
         };
-        let after = match apply_edit(before, edit) {
+        let after = match apply_edit(&before, edit) {
             Ok(after) => after,
             Err((code, detail)) => {
                 refusals.push(refuse(code, detail));
@@ -511,11 +651,12 @@ fn plan_edits(
             planned.push(Planned {
                 index: edit.index,
                 reference: edit.reference.clone(),
-                kind: edit.kind,
+                kind: edit.kind.clone(),
                 kiid: kiid.to_string(),
                 guard: guard(footprint),
-                changed: field_with_normalized_angle(&after) != field_with_normalized_angle(before),
-                before: before.clone(),
+                changed: field_with_normalized_angle(&after)
+                    != field_with_normalized_angle(&before),
+                before,
                 after,
             });
         }
@@ -694,10 +835,28 @@ fn field_with_normalized_angle(field: &Field) -> Field {
 }
 
 fn with_normalized_field_angles(mut footprint: FootprintInstance) -> FootprintInstance {
-    for kind in [FieldKind::Reference, FieldKind::Value] {
-        let slot = kind.slot(&mut footprint);
-        if let Some(field) = slot.as_ref() {
-            *slot = Some(field_with_normalized_angle(field));
+    for kind in [
+        FieldKind::Reference,
+        FieldKind::Value,
+        FieldKind::Datasheet,
+        FieldKind::Description,
+    ] {
+        if let Some(slot) = kind.mandatory_slot(&mut footprint) {
+            if let Some(field) = slot.as_ref() {
+                *slot = Some(field_with_normalized_angle(field));
+            }
+        }
+    }
+    if let Some(definition) = footprint.definition.as_mut() {
+        for item in &mut definition.items {
+            if konnect_ipc::builders::any_is(item, FIELD_TYPE) {
+                if let Ok(field) = Field::decode(item.value.as_slice()) {
+                    *item = konnect_ipc::builders::pack_any(
+                        &field_with_normalized_angle(&field),
+                        FIELD_TYPE,
+                    );
+                }
+            }
         }
     }
     footprint
@@ -710,7 +869,7 @@ fn with_normalized_field_angles(mut footprint: FootprintInstance) -> FootprintIn
 fn file_difference(
     before: &str,
     after: &str,
-    edited: &BTreeMap<String, Vec<&'static str>>,
+    edited: &BTreeMap<String, Vec<String>>,
 ) -> Option<String> {
     use konnect_sexp::SexpNode;
     let parse = |source: &str| {
@@ -726,7 +885,7 @@ fn file_difference(
             .into_iter()
             .find(|fp| fp.find_str("uuid").or_else(|| fp.find_str("tstamp")) == Some(id))
     }
-    fn kept<'a>(footprint: &'a SexpNode, fields: &[&str]) -> Vec<&'a SexpNode> {
+    fn kept<'a>(footprint: &'a SexpNode, fields: &[String]) -> Vec<&'a SexpNode> {
         footprint
             .children()
             .unwrap_or_default()
@@ -736,7 +895,7 @@ fn file_difference(
                     && clause
                         .get(1)
                         .and_then(SexpNode::as_str)
-                        .is_some_and(|name| fields.contains(&name)))
+                        .is_some_and(|name| fields.iter().any(|f| f == name)))
             })
             .collect()
     }
@@ -841,6 +1000,8 @@ impl std::error::Error for FieldEditStale {}
 
 enum LiveOutcome {
     Unsupported {
+        capability: &'static str,
+        needs: &'static str,
         kicad_version: String,
     },
     Blocked(Vec<Refusal>),
@@ -880,10 +1041,24 @@ fn run_live(
     edits: &[FieldEdit],
     dry_run: bool,
 ) -> anyhow::Result<LiveOutcome> {
-    if edits.iter().any(|e| e.visible.is_some()) {
+    let wants_visible = edits.iter().any(|e| e.visible.is_some());
+    let wants_user = edits.iter().any(|e| matches!(e.kind, FieldKind::User(_)));
+    if wants_visible || wants_user {
         let version = client.get_kicad_version()?;
-        if (version.major, version.minor, version.patch) < FIELD_VISIBLE_MIN_KICAD {
+        let current = (version.major, version.minor, version.patch);
+        if wants_user && current < USER_FIELD_MIN_KICAD {
             return Ok(LiveOutcome::Unsupported {
+                capability: "user_fields",
+                needs: "Editing a user field live needs KiCad 10.0.8 or newer (the version it \
+                        was measured on)",
+                kicad_version: version.full_version,
+            });
+        }
+        if wants_visible && current < FIELD_VISIBLE_MIN_KICAD {
+            return Ok(LiveOutcome::Unsupported {
+                capability: "visible",
+                needs: "Hiding or showing a footprint field needs KiCad 9.0.1 or newer \
+                        (Field.visible)",
                 kicad_version: version.full_version,
             });
         }
@@ -929,12 +1104,12 @@ fn run_live(
         Ok(after) => after,
         Err(reason) => return Ok(LiveOutcome::Unverified { reason }),
     };
-    let mut edited: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
+    let mut edited: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for plan in planned.iter().filter(|p| p.changed) {
         edited
             .entry(plan.kiid.clone())
             .or_default()
-            .push(plan.kind.name());
+            .push(plan.kind.name().to_string());
     }
     let saved = match client.save_document_to_string_in(document.clone()) {
         Ok(saved) => saved,
@@ -975,7 +1150,7 @@ fn commit_edits(
         if guard(footprint) != plan.guard {
             return Err(stale("the footprint was moved, flipped, rotated or (un)locked").into());
         }
-        if plan.kind.of(footprint) != Some(&plan.before) {
+        if plan.kind.lookup(footprint) != FieldLookup::Found(Box::new(plan.before.clone())) {
             return Err(stale(&format!("its {} field was changed", plan.kind.name())).into());
         }
         before
@@ -984,7 +1159,9 @@ fn commit_edits(
         let target = sent
             .entry(plan.kiid.clone())
             .or_insert_with(|| footprint.clone());
-        *plan.kind.slot(target) = Some(plan.after.clone());
+        plan.kind
+            .put(target, plan.after.clone())
+            .map_err(|reason| stale(&reason))?;
     }
     let ids: Vec<String> = sent.keys().cloned().collect();
     let items = sent
@@ -1019,7 +1196,9 @@ fn verify_commit(
     for (kiid, original) in before {
         let mut expected = original.clone();
         for plan in planned.iter().filter(|p| p.changed && &p.kiid == kiid) {
-            *plan.kind.slot(&mut expected) = Some(plan.after.clone());
+            plan.kind
+                .put(&mut expected, plan.after.clone())
+                .map_err(|e| format!("{} ({kiid}): {e}", reference_of(original)))?;
         }
         let reference = reference_of(original).to_string();
         let Some(actual) = current.iter().find(|fp| kiid_of(fp) == Some(kiid.as_str())) else {
@@ -1072,14 +1251,48 @@ fn edit_entry(plan: &Planned, after: &Field) -> Value {
     })
 }
 
-fn summary(board: &std::path::Path, entries: Vec<Value>, changed: usize) -> Map<String, Value> {
+fn summary(
+    board: &std::path::Path,
+    source: &str,
+    entries: Vec<Value>,
+    changed: usize,
+) -> Map<String, Value> {
     let mut body = Map::new();
     body.insert("board".into(), json!(board.display().to_string()));
-    body.insert("source".into(), json!("ipc"));
+    body.insert("source".into(), json!(source));
     body.insert("count".into(), json!(entries.len()));
     body.insert("changed".into(), json!(changed));
     body.insert("edits".into(), Value::Array(entries));
     body
+}
+
+fn blocked_result(refusals: &[Refusal]) -> CallToolResult {
+    let reasons: Vec<String> = refusals.iter().map(Refusal::render).collect();
+    CallToolResult::error_kind(
+        ToolErrorKind::PlanBlocked {
+            operation: OPERATION.to_string(),
+            reasons: reasons.clone(),
+        },
+        format!(
+            "No field was changed; {} edit(s) cannot be applied:\n{}",
+            refusals.len(),
+            reasons.join("\n")
+        ),
+    )
+}
+
+fn editor_unavailable(message: &str) -> CallToolResult {
+    CallToolResult::error_kind(
+        ToolErrorKind::EditorUnavailable {
+            editor: "pcb".to_string(),
+            reason: message.to_string(),
+        },
+        format!(
+            "KiCad is reachable but could not serve {OPERATION} on the requested board, so it \
+             may hold the board and the saved file was not edited; nothing was written: \
+             {message}"
+        ),
+    )
 }
 
 async fn handle_edit_footprint_fields(
@@ -1097,82 +1310,51 @@ async fn handle_edit_footprint_fields(
         Err(result) => return Ok(result),
     };
 
-    let live = with_bound_board_ipc_classified(ctx, &board, move |client, document| {
-        run_live(client, document, &edits, dry_run)
+    let live_edits = edits.clone();
+    let observed = live_board::observe(ctx, &board, move |client, document| {
+        run_live(client, document, &live_edits, dry_run)
     })
     .await?;
-    let outcome = match live {
-        Ok(BoardBinding::Bound(outcome)) => outcome,
-        Ok(BoardBinding::Unserved { message, .. }) => {
-            return Ok(CallToolResult::error_kind(
-                ToolErrorKind::EditorUnavailable {
-                    editor: "pcb".to_string(),
-                    reason: message.clone(),
-                },
-                format!(
-                    "KiCad must be running with the requested board open; the saved file is \
-                     never edited by {OPERATION}: {message}"
-                ),
-            ))
+    let outcome = match observed {
+        LiveBoard::Answered(outcome) => outcome,
+        LiveBoard::Unserved { message, .. } | LiveBoard::Rejected(message) => {
+            return Ok(editor_unavailable(&message))
         }
-        Err(konnect_ipc::IpcFailure::Target { error, .. }) => {
-            return Ok(ipc_target_error_result(&error))
-        }
-        Err(konnect_ipc::IpcFailure::Uncertain(message)) => {
-            return Ok(ipc_uncertain_result(&message))
-        }
-        Err(konnect_ipc::IpcFailure::Recovered(message)) => {
-            return Ok(ipc_recovered_result(&message))
-        }
-        Err(error) => {
-            return Ok(CallToolResult::error_kind(
-                ToolErrorKind::EditorUnavailable {
-                    editor: "pcb".to_string(),
-                    reason: error.message().to_string(),
-                },
-                format!(
-                    "KiCad could not serve {OPERATION} on the requested board; nothing was \
-                     written: {error}"
-                ),
-            ))
+        other => {
+            return match board_write_route(&board, OPERATION, other) {
+                BoardWrite::File(reason) => run_file(&board, &edits, dry_run, &reason),
+                BoardWrite::Refused(result) => Ok(result),
+                BoardWrite::Ipc(outcome) => Ok(live_result(&board, outcome)),
+            }
         }
     };
+    Ok(live_result(&board, outcome))
+}
 
-    Ok(match outcome {
-        LiveOutcome::Unsupported { kicad_version } => CallToolResult::error_kind(
+fn live_result(board: &std::path::Path, outcome: LiveOutcome) -> CallToolResult {
+    match outcome {
+        LiveOutcome::Unsupported {
+            capability,
+            needs,
+            kicad_version,
+        } => CallToolResult::error_kind(
             ToolErrorKind::UnsupportedCapability {
-                capability: format!("{OPERATION}.visible"),
+                capability: format!("{OPERATION}.{capability}"),
                 kicad_version: Some(kicad_version.clone()),
             },
-            format!(
-                "Hiding or showing a footprint field needs KiCad 9.0.1 or newer (Field.visible); \
-                 this KiCad is {kicad_version}. Nothing was written."
-            ),
+            format!("{needs}; this KiCad is {kicad_version}. Nothing was written."),
         ),
-        LiveOutcome::Blocked(refusals) => {
-            let reasons: Vec<String> = refusals.iter().map(Refusal::render).collect();
-            CallToolResult::error_kind(
-                ToolErrorKind::PlanBlocked {
-                    operation: OPERATION.to_string(),
-                    reasons: reasons.clone(),
-                },
-                format!(
-                    "No field was changed; {} edit(s) cannot be applied:\n{}",
-                    refusals.len(),
-                    reasons.join("\n")
-                ),
-            )
-        }
+        LiveOutcome::Blocked(refusals) => blocked_result(&refusals),
         LiveOutcome::DryRun(planned) => {
             let changed = planned.iter().filter(|p| p.changed).count();
             let entries = planned.iter().map(|p| edit_entry(p, &p.after)).collect();
-            let mut body = summary(&board, entries, changed);
+            let mut body = summary(board, "ipc", entries, changed);
             body.insert("dry_run".into(), json!(true));
             CallToolResult::json(&Value::Object(body))
         }
         LiveOutcome::Unchanged(planned) => {
             let entries = planned.iter().map(|p| edit_entry(p, &p.before)).collect();
-            let mut body = summary(&board, entries, 0);
+            let mut body = summary(board, "ipc", entries, 0);
             body.insert(
                 "note".into(),
                 json!("Every field already has the requested values; no KiCad commit was made."),
@@ -1196,12 +1378,15 @@ async fn handle_edit_footprint_fields(
                 .map(|plan| {
                     let field = after
                         .get(&plan.kiid)
-                        .and_then(|fp| plan.kind.of(fp))
-                        .unwrap_or(&plan.before);
-                    edit_entry(plan, field)
+                        .and_then(|fp| match plan.kind.lookup(fp) {
+                            FieldLookup::Found(field) => Some(*field),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| plan.before.clone());
+                    edit_entry(plan, &field)
                 })
                 .collect();
-            let mut body = summary(&board, entries, changed);
+            let mut body = summary(board, "ipc", entries, changed);
             body.insert(
                 "undo".into(),
                 json!("One KiCad undo step reverses the whole batch."),
@@ -1220,8 +1405,59 @@ async fn handle_edit_footprint_fields(
                  reverses the whole batch."
             ),
         ),
-    })
+    }
 }
+
+/// The closed-board path: plan against the saved bytes, check the prepared
+/// text, and replace the file only if it still holds those bytes. Write
+/// failures (`conflict`, a KiCad lock appearing, an uncertain write) return
+/// as `Err` so the dispatcher gives them their typed error kinds.
+fn run_file(
+    board: &std::path::Path,
+    edits: &[FieldEdit],
+    dry_run: bool,
+    reason: &NoLiveBoard,
+) -> anyhow::Result<CallToolResult> {
+    let content = konnect_sexp::writer::read_consistent(board)?;
+    let (updated, planned) = match file::plan_file(&content, edits) {
+        Ok(plan) => plan,
+        Err(file::FilePlanError::Refused(refusals)) => return Ok(blocked_result(&refusals)),
+        Err(file::FilePlanError::Internal(problem)) => {
+            return Ok(CallToolResult::error_kind(
+                ToolErrorKind::HandlerError {
+                    reason: problem.clone(),
+                },
+                format!(
+                    "{OPERATION} could not prepare the saved board ({problem}); nothing was \
+                     written."
+                ),
+            ))
+        }
+    };
+    let changed = planned.iter().filter(|p| p.changed).count();
+    let entries = planned.iter().map(|p| edit_entry(p, &p.after)).collect();
+    let mut body = summary(board, "file", entries, changed);
+    body.insert("fallback_reason".into(), reason.evidence());
+    body.insert("warning".into(), json!(reason.warning()));
+    if dry_run {
+        body.insert("dry_run".into(), json!(true));
+    } else if changed == 0 {
+        body.insert(
+            "note".into(),
+            json!("Every field already has the requested values; the file was not written."),
+        );
+    } else {
+        crate::tools::pcb_components::persist_board_replacement(board, &content, &updated)?;
+        body.insert(
+            "undo".into(),
+            json!("There is no KiCad undo step: the saved board file was edited directly."),
+        );
+    }
+    Ok(CallToolResult::json(&Value::Object(body)))
+}
+
+#[path = "footprint_fields_file.rs"]
+mod file;
 
 #[cfg(test)]
 #[path = "footprint_fields_tests.rs"]

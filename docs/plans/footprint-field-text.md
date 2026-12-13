@@ -18,14 +18,14 @@ In scope:
   - `placement` grows from 5 to 6 tools and is also the natural home for a later automatic silk placer.
 - Per field: position, angle, visibility, height/width, stroke thickness, layer.
 - `dry_run` returns the pre-check and the computed end state without writing.
-- Live over IPC only (`BoardAccess::LiveOnly`). A board KiCad does not hold is refused and its file is not touched.
+- Live over IPC only (`BoardAccess::LiveOnly`). A board KiCad does not hold is refused and its file is not touched. (Superseded by the file path in `footprint-field-text-ext.md`.)
 
 Out of scope:
 
 - Automatic silk placement (later tool).
-- Other fields (Datasheet, Description, user fields) and field content; `edit_component` still changes the value.
+- Field content; `edit_component` still changes the value. (Datasheet, Description and user fields were added later, see `footprint-field-text-ext.md`.)
 - Footprint user texts (`fp_text user`, e.g. a second `REF**`). They are `BoardText`, not `Field`, in the API, and since KiCad 9.0.1 plain texts have no visibility of their own. **Follow-up issue.**
-- A file fallback for closed boards.
+- A file fallback for closed boards (added later, see `footprint-field-text-ext.md`).
 - Warnings about the board's minimum text height/thickness; `run_drc` reports those (`text_height`, `text_thickness`).
 
 ## 3. Interface

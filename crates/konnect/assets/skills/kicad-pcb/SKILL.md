@@ -451,11 +451,18 @@ Common DRC errors and fixes:
 4. `save_project`, then `run_drc` again: the silk count must drop, no new
    text-size warnings may appear, and `unconnected_items` must stay 0.
 
-`edit_footprint_fields` needs the board open in KiCad. It refuses, without
-changing anything, locked footprints, a `layer` from the other side, and
-footprints with a component class or units block (KiCad's API would delete
-those when writing the footprint back). Footprint-owned user texts such as a
-second `REF**` are not fields and cannot be edited with it.
+`edit_footprint_fields` edits `Reference`, `Value`, `Datasheet`,
+`Description` or a user field by its exact name (e.g. `MPN`; live this needs
+KiCad 10.0.8+). With the board open in KiCad it works live. When KiCad does
+not hold the board and no editor lock is present, it rewrites the saved file
+instead (`source: "file"`, no KiCad undo; open the board afterwards to check).
+A lock file or a board seen live earlier in the session is refused as
+`unsafe_file_fallback`: open the board in KiCad and retry. It refuses, without
+changing anything, locked footprints, a `layer` from the other side, a field
+the footprint lacks or carries twice, and, live, footprints with a component
+class or units block (KiCad's API would delete those when writing the
+footprint back). Footprint-owned user texts such as a second `REF**` are not
+fields and cannot be edited with it.
 
 ### Read `owner` before deciding on a board-edge violation
 
