@@ -91,12 +91,16 @@ longer refuses those keys.
   `plan_blocked` for a rename onto an existing field and for a field a KiCad 10
   variant overrides. The `plan_blocked` error names
   `batch_edit_schematic_components` as its `operation`. A parse error names
-  `edits[i].remove_fields` or `edits[i].rename_fields`.
+  `edits[i].remove_fields` or `edits[i].rename_fields`, and a structural item
+  without a reference names `edits[i].reference`.
 - **Contract: a batch with any item carrying `remove_fields` or
   `rename_fields` is all-or-nothing**, as a batch with a native attribute
-  already is. Any refused item (malformed, not found, a refused field, a
-  structural refusal) writes nothing and lists the item in
-  `outcome.failures`. Batches without either keep the per-item contract.
+  already is. Any refused item writes nothing. Items refused while planning
+  (malformed structural keys, not found, a refused field, a structural
+  refusal) are listed by index in `outcome.failures`. Malformed native
+  attribute arguments keep their existing plain `invalid_argument`, and a
+  refusal from the readback before the write names no item. Batches without
+  either key keep the per-item contract.
 - A component edited this way must be named by exactly one item; another item
   naming the same reference is `invalid_argument` naming `edits`.
 - Those components are bound by uuid (two unannotated symbols sharing a unit

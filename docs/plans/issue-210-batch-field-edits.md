@@ -56,6 +56,9 @@ Why, from the evidence:
    bound intent once from one parse of the prospective document and once from
    the committed file, whichever contract is chosen. The structural items add
    one pre-edit observation each (needed to compare renamed placements).
+   Planning re-binds a structural item's units by uuid for its plan, its text
+   variable scan and each field it assigns, a whole-file parse each; that
+   cost is the same under either contract.
 
 Per-item retry stays cheap: the same remove or rename twice is a no-op
 (`already_absent`, `already_renamed`), so re-sending a corrected batch is
@@ -173,10 +176,6 @@ updated" when the batch carries structural keys.
    `status: failed`. A post-commit `mutation_outcome_uncertain` maps to
    `status: uncertain`, `written: null` (unit test of the mapping; there is no
    post-commit fault hook in the shared commit).
-9. Parity cases from #37: escaped names (`a"b\c`), a case-only rename, a
-   field on only some units, structural plus native attributes in one item
-   and in separate items, two `R?` symbols (`ambiguous_target`), and a
-   structural item plus a non-structural item on one reference.
 6. Batches without structural keys keep their per-item behavior (existing
    tests unchanged).
 7. The schema advertises both keys per item, and the handler accepts exactly
@@ -184,6 +183,10 @@ updated" when the batch carries structural keys.
 8. Real `konnect` + `kicad-cli` drive: netlist before/after shows the removed
    field gone and the renamed field under its new name with the same value;
    each refusal leaves the file `cmp`-identical; a mixed batch writes nothing.
+9. Parity cases from #37: escaped names (`a"b\c`), a case-only rename, a
+   field on only some units, structural plus native attributes in one item
+   and in separate items, two `R?` symbols (`ambiguous_target`), and a
+   structural item plus a non-structural item on one reference.
 
 ## Docs
 

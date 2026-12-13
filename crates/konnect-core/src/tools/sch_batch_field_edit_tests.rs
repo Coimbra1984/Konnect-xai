@@ -318,7 +318,30 @@ async fn prospective_mismatch_refuses_the_batch() {
         json!([{"reference": "R1", "remove_fields": ["MPN"]}]),
     )
     .await;
+    assert_commit_refused(&result);
+    assert_eq!(read(&path), SHEET);
+}
+
+fn assert_commit_refused(result: &CallToolResult) {
     assert!(result.is_error, "{result:?}");
+    let outcome = &body(result)["outcome"];
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert_eq!(outcome["written"], false, "{outcome}");
+    assert_eq!(outcome["applied"], json!([]), "{outcome}");
+}
+
+// B5: a native-attribute batch whose prospective readback differs now also
+// carries the batch outcome.
+#[tokio::test]
+async fn attribute_batch_prospective_mismatch_carries_the_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sheet(&dir, SHEET);
+    sch_components::inject_component_prospective_fault(
+        "(property \"Value\" \"10k\"",
+        "(property \"Value\" \"11k\"",
+    );
+    let result = batch(&path, json!([{"reference": "R1", "dnp": true}])).await;
+    assert_commit_refused(&result);
     assert_eq!(read(&path), SHEET);
 }
 
