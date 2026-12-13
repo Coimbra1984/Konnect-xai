@@ -105,6 +105,8 @@ impl FieldEditRequest {
 
     /// Refuse a name this call also sets through `fields` or moves through
     /// `field_placements`: the order of the two edits would decide the result.
+    /// Names compare case-insensitively, as rename collisions do, because a
+    /// `fields` entry may create a field next to the renamed one.
     pub(super) fn check_against(
         &self,
         fields: Option<&Map<String, Value>>,
@@ -117,7 +119,7 @@ impl FieldEditRequest {
         );
         for (argument, name) in touched {
             for (other, map) in [("fields", fields), ("field_placements", placements)] {
-                if map.is_some_and(|map| map.contains_key(name)) {
+                if map.is_some_and(|map| map.keys().any(|key| key.eq_ignore_ascii_case(name))) {
                     return Err(invalid_arg(
                         argument,
                         &format!("'{name}' is also named in {other}; use separate calls"),

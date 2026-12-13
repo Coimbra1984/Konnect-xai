@@ -188,6 +188,8 @@ async fn invalid_requests_refuse_the_whole_batch() {
         json!({"reference": "R1", "rename_fields": {"MPN": "X"}, "remove_fields": ["MPN"]}),
         json!({"reference": "R1", "remove_fields": ["MPN"], "fields": {"MPN": "v"}}),
         json!({"reference": "R1", "rename_fields": {"MPN": "X"}, "fields": {"X": "v"}}),
+        json!({"reference": "R1", "rename_fields": {"MPN": "Part"}, "fields": {"part": "v"}}),
+        json!({"reference": "R1", "remove_fields": ["MPN"], "fields": {"mpn": "v"}}),
         json!({"reference": "R1", "remove_fields": "MPN"}),
         json!({"reference": "R1", "remove_fields": []}),
         json!({"reference": "R1", "remove_fields": [1]}),
@@ -302,6 +304,42 @@ async fn repeating_a_structural_batch_writes_nothing() {
         json!([{"from": "MPN", "to": "Part", "value": "MPN-679-R1"}])
     );
     assert_eq!(read(&path), written);
+    let u1_units = response["field_edits"][0]["units"].as_array().unwrap();
+    assert_eq!(u1_units.len(), 3, "{response}");
+    assert!(u1_units
+        .iter()
+        .all(|unit| unit["fields"].get("MPN").is_none()));
+    assert_eq!(
+        response["field_edits"][1]["units"][0]["fields"]["Part"],
+        "MPN-679-R1"
+    );
+}
+
+// A field named as a text variable in the original sheet is reported.
+#[tokio::test]
+async fn text_variable_references_are_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = SHEET.replace(
+        "(property \"Description\" \"Resistor\"",
+        "(property \"Description\" \"Resistor ${MPN}\"",
+    );
+    let path = sheet(&dir, &source);
+    let result = batch(
+        &path,
+        json!([
+            {"reference": "U1", "remove_fields": ["LCSC"]},
+            {"reference": "R1", "remove_fields": ["MPN"]}
+        ]),
+    )
+    .await;
+    assert!(!result.is_error, "{result:?}");
+    let edits = &body(&result)["field_edits"];
+    assert_eq!(edits[0]["text_variable_references"], json!([]), "{edits}");
+    assert_eq!(
+        edits[1]["text_variable_references"],
+        json!(["Resistor ${MPN}"]),
+        "{edits}"
+    );
 }
 
 // B5: a prospective document that does not match the plan writes nothing.

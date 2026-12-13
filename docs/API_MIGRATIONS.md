@@ -87,7 +87,7 @@ longer refuses those keys.
 
 - Same refusals as the single tool: `invalid_argument` for mandatory or
   `ki_*` names, bad new names, chains and swaps, a name also set in the item's
-  `fields`, malformed shapes, and a rename where neither name is present;
+  `fields` (compared case-insensitively), malformed shapes, and a rename where neither name is present;
   `plan_blocked` for a rename onto an existing field and for a field a KiCad 10
   variant overrides. The `plan_blocked` error names
   `batch_edit_schematic_components` as its `operation`. A parse error names
@@ -95,9 +95,10 @@ longer refuses those keys.
   without a reference names `edits[i].reference`.
 - **Contract: a batch with any item carrying `remove_fields` or
   `rename_fields` is all-or-nothing**, as a batch with a native attribute
-  already is. Any refused item writes nothing. Items refused while planning
-  (malformed structural keys, not found, a refused field, a structural
-  refusal) are listed by index in `outcome.failures`. Malformed native
+  already is. Any refused item writes nothing. Malformed structural keys
+  (refused before the file is read) and items refused while planning (not
+  found, a refused field, a structural refusal) are listed by index in
+  `outcome.failures`. Malformed native
   attribute arguments keep their existing plain `invalid_argument`, and a
   refusal from the readback before the write names no item. Batches without
   either key keep the per-item contract.
@@ -112,6 +113,11 @@ longer refuses those keys.
 - New response key `field_edits`, one entry per structural item:
   `index`, `reference`, `removed_fields`, `renamed_fields`, `already_absent`,
   `already_renamed`, `text_variable_references`, `units` (readback).
+- Behavior change for `edit_schematic_component`: a removed or renamed name
+  that `fields` or `field_placements` names in another case (`fields.part`
+  next to a rename to `Part`) is now `invalid_argument` too. Before, the
+  exact-case check let `fields` create a second field that differs from the
+  renamed one only in case, which the rename collision rule refuses.
 - Behavior change for native-attribute batches: a verified-commit failure now
   carries the batch `outcome`. A refusal before the write is
   `status: failed`, `written: false`; a failed readback after the write keeps
