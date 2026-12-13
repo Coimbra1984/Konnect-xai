@@ -9,7 +9,7 @@ Prompted by a comparison with mixelpixx/Konnect#829, which asks for two things t
 2. A guarded file path for closed boards, as `move_component` has.
 
 This plan also covers evidence for `silk_edge_clearance` and a check against `docs/RELIABILITY_CONTRACT.md`.
-Unchanged: no new tool, toolset `placement` with 6 tools, 233 tools in total.
+Unchanged: no new tool and no change to the toolset `placement` or to the tool count.
 
 ## 1. Fields
 
