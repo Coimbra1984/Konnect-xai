@@ -176,12 +176,12 @@ request needs hosted KiCad acceptance evidence.
 
 The existing Windows workflow verifies and installs the official KiCad 10.0.5
 installer and continues to gate publication. The [macOS and Linux workflow](../.github/workflows/e2e-kicad-unix.yml)
-uses KiCad 10.0.8 on macOS arm64 and 10.0.9 on Ubuntu 24.04 x64 and arm64
-(the macOS DMG for 10.0.9 was not published yet). The macOS lane
-verifies the official DMG checksum and falls back to the matching upstream
-source commit for demos. The Ubuntu lanes install exact versions from the
-official KiCad stable PPA; if it supersedes the pinned packages, update the
-expected version and package pins together and rerun the lanes. Each job
+uses KiCad 10.0.8 on macOS arm64 and the newest KiCad 10.0.x on Ubuntu
+24.04 x64 and arm64. The macOS lane verifies the official DMG checksum and
+falls back to the matching upstream source commit for demos. The Ubuntu lanes
+install the unpinned packages from the official KiCad 10.0 PPA, which keeps
+only its newest build, and fail if the installed version leaves the 10.0
+series; the job log records the version that ran. Each job
 requires a nonempty demo corpus with `KONNECT_REQUIRE_DEMOS=1`.
 
 Collect three consecutive successful scheduled runs of the macOS and Linux
