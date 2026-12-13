@@ -89,8 +89,16 @@ structurally unable to impersonate output from the current invocation.
 For a package attempt:
 
 ```
-export_manufacturing_package(board, output_dir, fab_house?, schematic?, jlcpcb_cpl_corrections_path?)
+export_manufacturing_package(board, output_dir, fab_house?, schematic?, variant?, jlcpcb_cpl_corrections_path?)
 ```
+
+For one assembly option of a KiCad 10 design variant, pass `variant` (exact
+name from `list_variants`). BOM and positions are then that variant's, without
+its DNP parts. The package is refused (`plan_blocked`) unless the board carries
+the variant as the schematic resolves it: after changing variants, run Update
+PCB from Schematic in KiCad and save the board. Footprints without a symbol
+(mounting holes) are listed in `board_only`. Record the variant name with the
+order.
 
 Pass `schematic` when assembly output requires a BOM. The tool attempts Gerber,
 drill, position, and BOM exports according to the request; individual failures
@@ -158,8 +166,8 @@ or filename choices:
 
 ```
 export_gerber(board, output_dir, layers?, drill_file?)
-export_bom(schematic, output, format?, fields?, group_by?, labels?, exclude_dnp?)
-export_position_file(board, output, format?, side?, units?)
+export_bom(schematic, output, format?, fields?, group_by?, labels?, exclude_dnp?, variant?)
+export_position_file(board, output, format?, side?, units?, variant?)
 ```
 
 Apply the same fresh-destination and artifact acceptance gate. A manual sequence

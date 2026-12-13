@@ -24,12 +24,14 @@ pub fn tools() -> Vec<ToolDef> {
             "export_manufacturing_package",
             "Generate ALL files needed for PCB fabrication and assembly in one call: \
              Gerbers, drill files, BOM (fab-house format), and pick-and-place positions. \
-             Targets a specific fab house (JLCPCB, PCBWay, etc.). JLCPCB assembly requires the exact board open in KiCad with IPC enabled; native pad midpoints and board exports use one stable live snapshot.",
+             Targets a specific fab house (JLCPCB, PCBWay, etc.). JLCPCB assembly requires the exact board open in KiCad with IPC enabled; native pad midpoints and board exports use one stable live snapshot. \
+             With 'variant' (needs include_assembly), the BOM and positions are that design variant's: its DNP parts are left out, and the package is refused (plan_blocked) unless the board carries the variant exactly as the schematic resolves it (run Update PCB from Schematic in KiCad first).",
             json!({
                 "type": "object",
                 "properties": {
                     "board": { "type": "string", "description": "Path to .kicad_pcb file" },
                     "schematic": { "type": "string", "description": "Path to .kicad_sch file (for BOM generation)" },
+                    "variant": super::variants::variant_schema(),
                     "output_dir": { "type": "string", "description": "Directory to write all output files" },
                     "fab_house": {
                         "type": "string",
@@ -177,6 +179,24 @@ async fn handle_export_manufacturing_package(
             "requires fab_house='jlcpcb' and include_assembly=true",
         ));
     }
+    // A design variant changes only the assembly files (BOM and positions).
+    let variant = if args.get("variant").is_some_and(|value| !value.is_null()) {
+        if !include_assembly {
+            return Ok(invalid_manufacturing_argument(
+                "variant",
+                "a variant changes only the assembly files; it requires include_assembly=true",
+            ));
+        }
+        let variant_schematic = schematic
+            .clone()
+            .unwrap_or_else(|| board.with_extension("kicad_sch"));
+        match super::variants::export_variant(args, &variant_schematic) {
+            Ok(variant) => variant,
+            Err(error) => return Ok(error),
+        }
+    } else {
+        None
+    };
 
     // Establish native geometry before creating/publishing any output. Keep the
     // staging owner alive for every CLI board export, not just CPL.
@@ -188,6 +208,26 @@ async fn handle_export_manufacturing_package(
     } else {
         None
     };
+    // The board bytes that are exported must carry the variant as the
+    // schematic resolves it (kicad-cli reads the board's own variant data).
+    let mut board_variant_report = None;
+    let mut checked_board = None;
+    if let Some((name, project)) = &variant {
+        let board_source = match &snapshot {
+            Some(snapshot) => snapshot.contents.clone(),
+            None => konnect_sexp::writer::read_consistent(&board)?,
+        };
+        let check = super::variants::board_check::check_board(&board_source, project, name)?;
+        if !check.mismatches.is_empty() {
+            return Ok(super::variants::write::plan_blocked(
+                "export_manufacturing_package",
+                check.mismatches,
+            ));
+        }
+        board_variant_report = Some(check);
+        checked_board = Some(board_source);
+    }
+    let variant_name = variant.as_ref().map(|(name, _)| name.as_str());
     let gerber_layers = if requested_gerber_layers.is_empty() {
         let board_source = match &snapshot {
             Some(snapshot) => snapshot.contents.clone(),
@@ -303,9 +343,25 @@ async fn handle_export_manufacturing_package(
                     .as_ref()
                     .context("JLCPCB snapshot missing")?
                     .midpoints,
+                variant_name,
             )
             .await
             .map(Some)
+        } else if let Some((name, project)) = &variant {
+            export_variant_positions(
+                cli_path,
+                &board,
+                checked_board
+                    .as_deref()
+                    .context("checked board bytes missing")?,
+                project,
+                name,
+                &pos_path,
+                position_units,
+                position_side,
+            )
+            .await
+            .map(|()| None)
         } else {
             export_generic_positions(
                 cli_path,
@@ -345,7 +401,8 @@ async fn handle_export_manufacturing_package(
         }
 
         // BOM
-        if let Some(ref sch) = schematic {
+        let variant_schematic = variant.as_ref().map(|_| board.with_extension("kicad_sch"));
+        if let Some(sch) = schematic.as_ref().or(variant_schematic.as_ref()) {
             let bom_path = if is_jlcpcb {
                 output_dir.join(format!("BOM-{project_name}.csv"))
             } else {
@@ -359,6 +416,7 @@ async fn handle_export_manufacturing_package(
                 labels: args["bom_labels"].as_str(),
                 group_by: args["bom_group_by"].as_str(),
                 exclude_dnp: true,
+                variant: variant_name,
             };
             let bom_result = if is_jlcpcb {
                 cli::export_bom_with_ref_range_delimiter(cli_path, sch, &bom_path, &bom_options, "")
@@ -477,6 +535,9 @@ async fn handle_export_manufacturing_package(
         "position_side": if include_assembly { Some(position_side) } else { None },
         "placement_orientation": cpl_orientation_evidence,
         "board_source": if snapshot.is_some() { "stable_live_ipc_snapshot" } else { "saved_file" },
+        "variant": variant_name,
+        "board_only": board_variant_report.as_ref().map(|check| &check.board_only),
+        "unmatched_path": board_variant_report.as_ref().map(|check| &check.unmatched_path),
         "project_settings_source": "saved_kicad_pro_if_present",
         "warnings": warnings,
         "summary": summary,
@@ -589,6 +650,54 @@ async fn export_generic_positions(
     cli::publish_verified_bytes(output, &filtered, "assembly position file").await
 }
 
+/// Positions of one design variant: kicad-cli applies the variant from the
+/// board (checked against the schematic beforehand), and every part the
+/// schematic resolver marks DNP in that variant is left out as well.
+#[allow(clippy::too_many_arguments)]
+async fn export_variant_positions(
+    cli_path: &str,
+    board: &Path,
+    checked: &str,
+    project: &super::variants::model::VariantProject,
+    variant: &str,
+    output: &Path,
+    units: &str,
+    side: &str,
+) -> anyhow::Result<()> {
+    // Only the bytes `check_board` accepted may be exported.
+    let unchanged = || async {
+        anyhow::ensure!(
+            tokio::fs::read(board).await? == checked.as_bytes(),
+            "the board changed after its variant check; export again"
+        );
+        Ok(())
+    };
+    unchanged().await?;
+    let staged = tempfile::tempdir()?;
+    let position_file = staged.path().join("positions.csv");
+    cli::export_position_file_for_variant(
+        cli_path,
+        board,
+        &position_file,
+        "csv",
+        units,
+        side,
+        true,
+        variant,
+    )
+    .await?;
+    let excluded: BTreeSet<String> = project
+        .resolve(Some(variant))
+        .into_iter()
+        .filter(|component| component.dnp)
+        .map(|component| component.reference)
+        .collect();
+    let position_bytes = tokio::fs::read(position_file).await?;
+    let filtered = exclude_position_references(&position_bytes, &excluded)?;
+    unchanged().await?;
+    cli::publish_verified_bytes(output, &filtered, "assembly position file").await
+}
+
 fn exclude_position_references(
     input: &[u8],
     excluded: &BTreeSet<String>,
@@ -630,6 +739,7 @@ pub(super) async fn export_jlcpcb_cpl(
     side: &str,
     project_policy_path: Option<&Path>,
     midpoints: &std::collections::BTreeMap<String, jlcpcb_midpoints::Midpoint>,
+    variant: Option<&str>,
 ) -> anyhow::Result<JlcpcbCplExport> {
     let staging = tempfile::tempdir_in(
         output
@@ -637,7 +747,18 @@ pub(super) async fn export_jlcpcb_cpl(
             .context("JLCPCB CPL output has no parent directory")?,
     )?;
     let native = staging.path().join("kicad-positions.csv");
-    cli::export_position_file_excluding_dnp(cli_path, board, &native, "csv", "mm", side).await?;
+    match variant {
+        Some(variant) => {
+            cli::export_position_file_for_variant(
+                cli_path, board, &native, "csv", "mm", side, true, variant,
+            )
+            .await?
+        }
+        None => {
+            cli::export_position_file_excluding_dnp(cli_path, board, &native, "csv", "mm", side)
+                .await?
+        }
+    }
     let source = tokio::fs::read_to_string(&native).await?;
     let policies = JlcpcbCorrectionPolicies::load(project_policy_path).await?;
     let (source, geometry) = jlcpcb_midpoints::convert_positions(&source, midpoints)?;
@@ -2349,6 +2470,7 @@ mod jlcpcb_assembly_tests {
             labels: Some("Designator,Comment,Footprint"),
             group_by: Some("Value,Footprint"),
             exclude_dnp: true,
+            variant: None,
         };
         cli::export_bom_with_ref_range_delimiter(&cli_path, &schematic, &enumerated, &options, "")
             .await
@@ -2397,15 +2519,23 @@ mod jlcpcb_assembly_tests {
             jlcpcb_midpoints::capture(&client, client.find_open_board(&board).unwrap()).unwrap();
         let staged = dir.path().join("ecc83-pp.kicad_pcb");
         std::fs::write(&staged, &snapshot.contents).unwrap();
-        let cpl_export =
-            export_jlcpcb_cpl(&cli_path, &staged, &cpl, "both", None, &snapshot.midpoints)
-                .await
-                .unwrap();
+        let cpl_export = export_jlcpcb_cpl(
+            &cli_path,
+            &staged,
+            &cpl,
+            "both",
+            None,
+            &snapshot.midpoints,
+            None,
+        )
+        .await
+        .unwrap();
         let options = cli::BomOptions {
             fields: Some("Reference,Value,Footprint"),
             labels: Some("Designator,Comment,Footprint"),
             group_by: Some("Value,Footprint"),
             exclude_dnp: true,
+            variant: None,
         };
         cli::export_bom_with_ref_range_delimiter(&cli_path, &schematic, &bom, &options, "")
             .await

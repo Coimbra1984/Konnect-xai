@@ -534,6 +534,7 @@ mod tests {
             "both",
             None,
             &snapshot.midpoints,
+            None,
         )
         .await
         .unwrap();
@@ -569,7 +570,8 @@ mod tests {
             &output,
             "both",
             None,
-            &incomplete
+            &incomplete,
+            None
         )
         .await
         .is_err());

@@ -300,7 +300,8 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "export_bom",
-            "Generate a Bill of Materials (BOM) CSV from the schematic's component data.",
+            "Generate a Bill of Materials (BOM) CSV from the schematic's component data. \
+             With 'variant', KiCad applies that design variant's DNP and field overrides.",
             json!({
                 "type": "object",
                 "properties": {
@@ -328,7 +329,8 @@ pub fn tools() -> Vec<ToolDef> {
                         "type": "boolean",
                         "description": "Exclude 'Do Not Place' components",
                         "default": true
-                    }
+                    },
+                    "variant": super::variants::variant_schema()
                 },
                 "required": ["schematic", "output"]
             }),
@@ -391,7 +393,12 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "export_position_file",
             "Generate a component placement (pick-and-place) position file for SMT assembly. \
-             KiCad automatically omits footprints marked exclude_from_pos_files.",
+             KiCad automatically omits footprints marked exclude_from_pos_files. With \
+             'variant', KiCad applies that design variant from the board's own variant data \
+             and leaves its DNP parts out; the export is refused (plan_blocked) unless the \
+             saved board carries the variant exactly as the schematic resolves it (run \
+             Update PCB from Schematic in KiCad first). Footprints without a symbol are \
+             reported as board_only, footprints of deleted symbols as unmatched_path.",
             json!({
                 "type": "object",
                 "properties": {
@@ -414,7 +421,8 @@ pub fn tools() -> Vec<ToolDef> {
                         "description": "Coordinate units for CSV: 'mm' (default) or 'in'. Gerber position output has format-defined units.",
                         "enum": ["mm", "in"],
                         "default": "mm"
-                    }
+                    },
+                    "variant": super::variants::variant_schema()
                 },
                 "required": ["board", "output"]
             }),
@@ -688,6 +696,15 @@ async fn handle_export_bom(
         // The schema has advertised this default since the tool shipped; the
         // handler never read it, so DNP parts landed in every BOM.
         exclude_dnp: args["exclude_dnp"].as_bool().unwrap_or(true),
+        variant: None,
+    };
+    let variant = match super::variants::export_variant(args, &schematic) {
+        Ok(variant) => variant.map(|(name, _)| name),
+        Err(error) => return Ok(error),
+    };
+    let options = cli::BomOptions {
+        variant: variant.as_deref(),
+        ..options
     };
 
     let cli = &ctx.config.kicad_cli;
@@ -699,7 +716,8 @@ async fn handle_export_bom(
             "output": output.to_str().unwrap_or(""),
             "format": format,
             "fields": options.fields,
-            "exclude_dnp": options.exclude_dnp
+            "exclude_dnp": options.exclude_dnp,
+            "variant": variant
         }))
         .unwrap(),
     ))
@@ -1082,7 +1100,45 @@ async fn handle_export_position_file(
     }
 
     let cli = &ctx.config.kicad_cli;
-    cli::export_position_file(cli, &board, &output, format, units, side).await?;
+    let schematic = board.with_extension("kicad_sch");
+    let variant = match args.get("variant") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(_) => match super::variants::export_variant(args, &schematic) {
+            Ok(variant) => variant,
+            Err(error) => return Ok(error),
+        },
+    };
+    let mut board_report = None;
+    match &variant {
+        None => cli::export_position_file(cli, &board, &output, format, units, side).await?,
+        Some((name, project)) => {
+            let before = konnect_sexp::writer::read_consistent(&board)?;
+            let check = super::variants::board_check::check_board(&before, project, name)?;
+            if !check.mismatches.is_empty() {
+                return Ok(super::variants::write::plan_blocked(
+                    "export_position_file",
+                    check.mismatches,
+                ));
+            }
+            // Exported to a staging file first: nothing reaches `output`
+            // unless the board still holds the bytes that were checked.
+            let staging = tempfile::tempdir()?;
+            let staged = staging.path().join("positions");
+            cli::export_position_file_for_variant(
+                cli, &board, &staged, format, units, side, true, name,
+            )
+            .await?;
+            if konnect_sexp::writer::read_consistent(&board)? != before {
+                anyhow::bail!(
+                    "{} changed during the export; nothing was written, export again",
+                    board.display()
+                );
+            }
+            let bytes = tokio::fs::read(&staged).await?;
+            cli::publish_verified_bytes(&output, &bytes, "position file").await?;
+            board_report = Some(check);
+        }
+    }
 
     let mut result = json!({
         "success": true,
@@ -1090,6 +1146,11 @@ async fn handle_export_position_file(
         "side": side,
         "output": output.to_str().unwrap_or("")
     });
+    if let (Some((name, _)), Some(check)) = (&variant, board_report) {
+        result["variant"] = json!(name);
+        result["board_only"] = json!(check.board_only);
+        result["unmatched_path"] = json!(check.unmatched_path);
+    }
     if format != "gerber" {
         result["units"] = json!(units);
     }

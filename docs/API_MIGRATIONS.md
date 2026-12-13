@@ -3,6 +3,36 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: KiCad 10 design variants
+
+New toolset `variants` (5 tools) and an optional `variant` argument on three
+exports. Nothing is removed; calls without `variant` behave as before.
+
+- `list_variants`, `create_variant`, `edit_variant` (rename and/or
+  description), `delete_variant`, `set_variant_component_state` (batch of at
+  most 200 items, all or nothing; adopts the shared batch `outcome`).
+- The registry is written where KiCad 10 keeps it, `schematic.variants` in the
+  `.kicad_pro` (`[{name, description?}]`, sorted by name). A top-level
+  `"variants"` key is only reported (`legacy_registry_location`).
+- Variant names are matched exactly (case-sensitive). A name that differs from
+  a known one only in case is refused with `invalid_argument` naming the
+  existing spelling; creating or renaming to such a name is `plan_blocked`.
+- Every write tool refuses while KiCad holds a lock on the root sheet, any
+  sheet or the `.kicad_pro` (`conflict`), and writes only after kicad-cli has
+  loaded the planned files and exported the touched variants' BOMs as
+  predicted. Without kicad-cli it refuses with `editor_unavailable` (no-ops
+  still succeed).
+- `export_bom`, `export_position_file` and `export_manufacturing_package`
+  accept `variant`. An unknown or mis-cased name is `invalid_argument` before
+  kicad-cli runs (kicad-cli itself would silently export the default). The
+  position exports compare the exported board's variant data with the
+  schematic and refuse a stale board (`plan_blocked`, "Update PCB from
+  Schematic"); with `variant`, `export_position_file` leaves the variant's DNP
+  parts out. `export_manufacturing_package` needs `include_assembly` for a
+  variant and reports `variant`, `board_only` and `unmatched_path`.
+- The board's variant data is never written by Konnect; run KiCad's Update PCB
+  from Schematic after a rename, delete or DNP change.
+
 ## Unreleased: remove and rename symbol fields; honest `Value` (#37)
 
 `edit_schematic_component` gains two optional arguments, so a caller no longer

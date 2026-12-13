@@ -31,6 +31,7 @@ Load additional toolsets as needed:
 ```
 load_toolset('library')          # search_symbols, get_symbol_info, list_symbol_libraries
 load_toolset('sch_batch')        # batch operations for 3+ items
+load_toolset('variants')         # KiCad 10 design variants (DNP and field overrides per variant)
 ```
 
 Always call `get_active_toolsets()` first to see what is already loaded.
@@ -228,6 +229,24 @@ custom field on every placed unit of each named component. `Reference`, `Value`,
 dedicated arguments or workflows for built-in fields. Inspect each result's
 “updated_units” and “created_units” counts, because a partially populated
 multi-unit component can report both.
+
+### Design variants (KiCad 10)
+
+One schematic, several assembly options (e.g. a THT and an SMD population):
+
+1. `list_variants(schematic)` — the existing names (case-sensitive) and
+   diagnostics; pass `variant` to see every part resolved for it.
+2. `create_variant(schematic, name, description?)` — registers the name in the
+   `.kicad_pro`; the new variant equals the default until a part is overridden.
+3. `set_variant_component_state(schematic, items)` — per item `variant`,
+   `reference`, `dnp` (`yes`/`no`/`inherit`) and/or `fields` (`{Value: "22k"}`,
+   `null` drops an override). Up to 200 items, all or nothing.
+4. `edit_variant` renames or re-describes, `delete_variant` removes a variant
+   and all its overrides.
+
+Close the schematic in KiCad first: every write is refused while eeschema has
+the project open. The board is not updated by these tools; run **Update PCB
+from Schematic** in KiCad before exporting variant positions.
 
 ### When to Use Batch vs Individual
 

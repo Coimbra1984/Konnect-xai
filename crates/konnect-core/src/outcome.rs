@@ -31,6 +31,7 @@ pub const ADOPTED_OUTCOME_TOOLS: &[&str] = &[
     "connect_pins_to_bus",
     "group_components",
     "run_design_review",
+    "set_variant_component_state",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

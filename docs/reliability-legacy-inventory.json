@@ -16,7 +16,8 @@
     "bulk_move_schematic_components",
     "connect_pins_to_bus",
     "group_components",
-    "run_design_review"
+    "run_design_review",
+    "set_variant_component_state"
   ],
   "legacy_entry_ceiling": 3,
   "legacy_entries": [
