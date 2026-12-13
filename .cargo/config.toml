@@ -1,2 +1,8 @@
 [alias]
 xtask = "run --package xtask --"
+
+# Keep Konnect state written by `cargo test` (one never-deleted lock file per
+# written path) out of the user's data directory (#199). Without `force`, an
+# explicit KONNECT_STATE_DIR (CI, Nix, a developer) still wins.
+[env]
+KONNECT_STATE_DIR = { value = "target/konnect-test-state", relative = true }

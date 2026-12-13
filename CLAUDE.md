@@ -45,6 +45,7 @@ cargo test --workspace --locked --doc
 cargo clippy --workspace --locked --all-targets -- -D warnings
 ```
 
+- `cargo` 経由のテストは `.cargo/config.toml` の `[env]` により、状態ディレクトリ（ロックファイルなど）としてチェックアウト直下の `target/konnect-test-state` を使う。`KONNECT_STATE_DIR` を明示した場合はそちらが優先される。
 - line・branch coverageは80%以上を維持する。計測結果を記録し、未計測を達成済みと表現しない。
 - 依存変更ではlockfileの差分と脆弱性を確認する。KiCad実機・viewer・plugin・packagingの検証は変更範囲に応じて追加する。
 - 失敗は修正して再検証する。実行できない検証は理由と未確認範囲を記録し、skipや環境制約による失敗をPASSと報告しない。
