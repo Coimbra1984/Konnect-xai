@@ -64,6 +64,11 @@ jobs:
         env:
           KONNECT_STATE_DIR: ${{ runner.temp }}/konnect-ci-state
         run: cargo test --workspace --locked --doc
+      # The steps above set KONNECT_STATE_DIR, so they cannot notice a plain
+      # local `cargo test` writing into the user's data directory (#199).
+      - name: Test state isolation
+        if: matrix.os == 'ubuntu-latest'
+        run: .github/scripts/check-test-state-isolation.sh
 
   # The npm launcher and the staging scripts are plain Node, so cargo never
   # sees them. The launcher sits between an MCP client and the server, where a
