@@ -3410,8 +3410,16 @@ mod tests {
         assert_eq!(body["outcome"]["failed"], 1, "{body}");
         assert_eq!(body["outcome"]["retry"]["safe"], true, "{body}");
         assert_eq!(body["outcome"]["retry"]["scope"], "whole_request", "{body}");
-        let instruction = body["outcome"]["retry"]["instruction"].as_str().unwrap();
-        assert!(instruction.starts_with("Do not repeat"), "{body}");
+        assert_eq!(
+            body["outcome"]["retry"]["instruction"],
+            "Do not repeat this call until each sheet in error.reasons (or blocking_reasons) \
+             is fixed: restore a sheet that is not found or remove it from its parent sheet \
+             in KiCad, fix the permissions of one that cannot be read, repair one that is \
+             not a KiCad schematic or whose symbols cannot be read (for example from a \
+             backup), and fix a recursive or too-deep sheet reference in KiCad. Then run \
+             annotate_schematic again with the same arguments; nothing was written.",
+            "{body}"
+        );
         let message = body["message"].as_str().unwrap();
         for reason in expected_reasons {
             assert!(message.contains(reason.as_str()), "{body}");
