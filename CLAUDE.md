@@ -10,7 +10,7 @@ Claude Code / Codex は、以下の6ステージで作業する。
 - 通常の新規作業は、このforkの最新 `main` を基点にする。remote名だけで対象を判断せず、接続先を確認する。
 - Scheduler管理のworktreeでは、用意されたブランチで作業し、main同期やブランチ切り替えを行わない。
 - 既存の固定ツールチェーンとlockfileを使い、無関係な依存更新を混ぜない。
-- 一時的な作業スペースは /Volumes/Storage/private を使うこと。/private はディスクスペースを逼迫させるので使わない。
+- 一時的な作業スペース（worktree、`CARGO_TARGET_DIR`、テストの一時ディレクトリ）は `~/.cache` 配下に作る。`/private`（`/tmp` を含む）はディスクスペースを逼迫させるので使わない。`/Volumes/Storage/private` はこのPCに存在しない。cargo のゲート前に空き容量を確認し、使い終えたビルドキャッシュは片付ける。
 
 ## 1. 仕様プランニング
 
