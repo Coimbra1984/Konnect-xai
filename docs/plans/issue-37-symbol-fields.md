@@ -61,6 +61,11 @@ stays removed.
   (renaming to `mpn` while `MPN` exists is refused), because exports and BOM
   presets compare field names loosely. The field being renamed is left out of
   that check, so a case-only rename (`mpn` to `MPN`) is allowed.
+  #210 extends this to names within one call: two rename targets that differ
+  only in case, a target that matches another rename's source in any case,
+  and a removed or renamed name that `fields` or `field_placements` names in
+  any case are refused, so no call can leave two fields differing only in
+  case.
 - `ki_*` names (KiCad's reserved library keys) are refused as remove or
   rename sources and as rename targets. `Sim.*` fields are ordinary user
   fields to this tool; removing or renaming one changes the symbol's

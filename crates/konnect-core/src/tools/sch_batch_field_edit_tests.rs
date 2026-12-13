@@ -185,6 +185,8 @@ async fn invalid_requests_refuse_the_whole_batch() {
         json!({"reference": "R1", "rename_fields": {"MPN": "a\nb"}}),
         json!({"reference": "R1", "rename_fields": {"MPN": "MPN"}}),
         json!({"reference": "R1", "rename_fields": {"MPN": "LCSC", "LCSC": "MPN"}}),
+        json!({"reference": "R1", "rename_fields": {"MPN": "Part", "LCSC": "part"}}),
+        json!({"reference": "R1", "rename_fields": {"MPN": "X", "x": "Y"}}),
         json!({"reference": "R1", "rename_fields": {"MPN": "X"}, "remove_fields": ["MPN"]}),
         json!({"reference": "R1", "remove_fields": ["MPN"], "fields": {"MPN": "v"}}),
         json!({"reference": "R1", "rename_fields": {"MPN": "X"}, "fields": {"X": "v"}}),

@@ -115,7 +115,9 @@ longer refuses those keys.
   `already_renamed`, `text_variable_references`, `units` (readback).
 - Behavior change for `edit_schematic_component`: a removed or renamed name
   that `fields` or `field_placements` names in another case (`fields.part`
-  next to a rename to `Part`) is now `invalid_argument` too. Before, the
+  next to a rename to `Part`), two rename targets that differ only in case
+  (`{MPN: Part, LCSC: part}`), and a target matching another rename's source
+  in another case are now `invalid_argument` too. Before, the
   exact-case check let `fields` create a second field that differs from the
   renamed one only in case, which the rename collision rule refuses.
 - Behavior change for native-attribute batches: a verified-commit failure now

@@ -72,17 +72,25 @@ impl FieldEditRequest {
         Ok(Some(request))
     }
 
+    /// Rename targets compare case-insensitively, as collisions with existing
+    /// fields do: `{MPN: Part, LCSC: part}` would leave two fields that
+    /// differ only in case. A pair's own case-only rename is not a chain.
     fn check_internal_overlaps(&self) -> Result<(), CallToolResult> {
         let olds: BTreeSet<&str> = self.renames.iter().map(|(old, _)| old.as_str()).collect();
-        let mut news = BTreeSet::new();
-        for (_, new) in &self.renames {
-            if !news.insert(new.as_str()) {
+        let mut news: Vec<&str> = Vec::new();
+        for (old, new) in &self.renames {
+            if news.iter().any(|seen| seen.eq_ignore_ascii_case(new)) {
                 return Err(invalid_arg(
                     RENAME,
-                    &format!("two fields cannot both be renamed to '{new}'"),
+                    &format!("two fields cannot both be renamed to '{new}' (any case)"),
                 ));
             }
-            if olds.contains(new.as_str()) {
+            news.push(new);
+            if self
+                .renames
+                .iter()
+                .any(|(other, _)| other != old && other.eq_ignore_ascii_case(new))
+            {
                 return Err(invalid_arg(
                     RENAME,
                     &format!(
@@ -93,7 +101,7 @@ impl FieldEditRequest {
             }
         }
         for name in &self.removes {
-            if olds.contains(name.as_str()) || news.contains(name.as_str()) {
+            if olds.contains(name.as_str()) || news.contains(&name.as_str()) {
                 return Err(invalid_arg(
                     REMOVE,
                     &format!("'{name}' is also named in rename_fields"),

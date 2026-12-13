@@ -73,7 +73,9 @@ Each item may carry `remove_fields` (array of names) and `rename_fields`
   `Footprint`, `Datasheet`, `Description`, any case), `ki_*` names, new names
   that are empty, contain control characters or are `DNP`, a rename onto its
   own name, chains and swaps, duplicates, empty arrays/objects, wrong JSON
-  types, a name also set in the same item's `fields`, and a rename where
+  types, a name also set in the same item's `fields` (any case; two rename
+  targets or a target and another source that differ only in case are also
+  refused, in both tools), and a rename where
   neither name is present on the component.
 - Refused with `plan_blocked`: a rename onto a field the component already
   has (case-insensitive) and removing or renaming a field that a KiCad 10
@@ -103,9 +105,11 @@ Batch-only rules:
   unit 1 and `U?` unit 2) bind as one component, as in the single tool; this
   parity limitation is stated, not fixed here.
 - A structural item's own `value`, `footprint` and `fields` are written to its
-  bound unit blocks (by uuid, re-found in the current text per item), not
-  found again by reference text. The not-found check runs first so a missing
-  reference reports `not_found`.
+  bound unit blocks (by uuid, re-found in the current text per item). Their
+  existence and power-symbol pre-checks still look the reference up by text,
+  as for any batch item; binding has already refused a reference that would
+  make the two differ. The not-found check runs first so a missing reference
+  reports `not_found`.
 - Within an item, structural edits apply first, then `value`, `footprint` and
   `fields`, as in the single tool.
 
