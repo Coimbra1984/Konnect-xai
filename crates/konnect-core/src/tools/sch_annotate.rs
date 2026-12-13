@@ -1540,15 +1540,19 @@ fn blocking_reasons(plan: &AnnotationPlan, survey: &SheetSurvey) -> Vec<String> 
     }
 }
 
-const UNBLOCK_INSTRUCTION: &str = "Do not repeat this call until each sheet in \
-    error.reasons (or blocking_reasons) is fixed: restore a sheet that is not found or \
-    remove it from its parent sheet in KiCad, fix the permissions of one that cannot be \
-    read, repair one that is not a KiCad schematic or whose symbols cannot be read (for \
-    example from a backup), and fix a recursive or too-deep sheet reference in KiCad. \
-    Then run annotate_schematic again with the same arguments; nothing was written.";
+/// How to make each kind of `unreadable_reasons` entry readable again.
+const SHEET_FIXES: &str = "restore a sheet that is not found or remove it from its \
+    parent sheet in KiCad, fix the permissions of one that cannot be read, repair one \
+    that is not a KiCad schematic or whose symbols cannot be read (for example from a \
+    backup), and fix a recursive or too-deep sheet reference in KiCad";
 
 fn unblock_retry() -> Value {
-    json!({"safe": true, "scope": "whole_request", "instruction": UNBLOCK_INSTRUCTION})
+    let instruction = format!(
+        "Do not repeat this call until each sheet in error.reasons (or blocking_reasons) \
+         is fixed: {SHEET_FIXES}. Then run {OPERATION} again with the same arguments; \
+         nothing was written."
+    );
+    json!({"safe": true, "scope": "whole_request", "instruction": instruction})
 }
 
 /// A refusal before any write: another sheet's numbers could not be reserved.
@@ -1579,6 +1583,26 @@ fn blocked(path: &Path, reasons: Vec<String>, requested: usize) -> CallToolResul
             requested,
             Some(unblock_retry()),
         ),
+    )
+}
+
+/// A reference rename refused before any write: the new reference cannot be
+/// checked against the designators of sheets that could not be read.
+fn rename_blocked(path: &Path, reasons: Vec<String>) -> CallToolResult {
+    let message = format!(
+        "Reference rename refused; {} is unchanged and nothing was written. These \
+         sheets of the project could not be read, so the new reference could not be \
+         checked against their designators: {}. To fix them, {SHEET_FIXES}. Then run \
+         edit_schematic_component again with the same arguments.",
+        path.display(),
+        reasons.join("; ")
+    );
+    CallToolResult::error_kind(
+        ToolErrorKind::PlanBlocked {
+            operation: "edit_schematic_component".to_string(),
+            reasons,
+        },
+        message,
     )
 }
 
@@ -1650,7 +1674,10 @@ pub(crate) fn rename_instance_reference(
     };
     let target = canonical_file(path);
     let survey = inspect_sheets(&roots, path, &project);
-    if !survey.unreadable.is_empty() || survey.sources.get(&target) != Some(&content) {
+    if !survey.unreadable.is_empty() {
+        return rename_blocked(path, survey.unreadable_reasons());
+    }
+    if survey.sources.get(&target) != Some(&content) {
         return CallToolResult::error(
             "Could not verify the selected project files. Inspect them before retrying.",
         );
@@ -3554,6 +3581,155 @@ mod tests {
             "{body}"
         );
         assert_eq!(project_references_of(dir.path(), "a.kicad_sch"), ["R2"]);
+    }
+
+    /// Rename the one saved placement on sheet `a`, as annotation's recovery does.
+    fn rename_on_a(a: &Path, reference: &str) -> CallToolResult {
+        let symbols = symbols_of(&std::fs::read_to_string(a).unwrap());
+        let [symbol] = symbols.as_slice() else {
+            panic!("sheet a holds one symbol, found {}", symbols.len());
+        };
+        let [row] = symbol.paths.as_slice() else {
+            panic!("sheet a's symbol has one instance row");
+        };
+        rename_instance_reference(
+            a,
+            &symbol.uuid,
+            Some(&row.project),
+            Some(&row.path),
+            reference,
+        )
+    }
+
+    /// Renaming `a`'s part to `R1`, which `b` holds, is refused untouched.
+    fn assert_rename_blocked(a: &Path, expected_reasons: &[String]) {
+        let a_before = std::fs::read_to_string(a).unwrap();
+        let result = rename_on_a(a, "R1");
+        let body = response_json(&result);
+        assert!(result.is_error, "{body}");
+        assert_eq!(
+            extract_error_kind(&result).as_deref(),
+            Some("plan_blocked"),
+            "{body}"
+        );
+        assert_eq!(
+            body["error"]["operation"], "edit_schematic_component",
+            "{body}"
+        );
+        assert_eq!(body["error"]["reasons"], json!(expected_reasons), "{body}");
+        let message = body["message"].as_str().unwrap();
+        for reason in expected_reasons {
+            assert!(message.contains(reason.as_str()), "{body}");
+        }
+        assert!(message.contains("nothing was written"), "{body}");
+        assert_eq!(std::fs::read_to_string(a).unwrap(), a_before);
+    }
+
+    #[test]
+    fn a_sheet_whose_symbols_cannot_be_read_blocks_a_reference_rename() {
+        let (dir, a, b, b_saved) = project_with_b_numbered();
+        break_symbols(&b, &b_saved);
+        assert_rename_blocked(
+            &a,
+            &[format!("{}: its symbols cannot be read", b.display())],
+        );
+
+        std::fs::write(&b, &b_saved).unwrap();
+        let taken = rename_on_a(&a, "R1");
+        assert_eq!(
+            extract_error_kind(&taken).as_deref(),
+            Some("invalid_argument"),
+            "the repaired sheet's R1 is reserved: {}",
+            response_json(&taken)
+        );
+        let renamed = rename_on_a(&a, "R2");
+        assert!(!renamed.is_error, "{}", response_json(&renamed));
+        assert_eq!(project_references(dir.path()), ["R2", "R1"]);
+
+        // A repeat cannot confirm the instance path while `b` is unreadable.
+        break_symbols(&b, &b_saved);
+        let a_before = std::fs::read_to_string(&a).unwrap();
+        let repeat = rename_on_a(&a, "R2");
+        assert_eq!(
+            extract_error_kind(&repeat).as_deref(),
+            Some("plan_blocked"),
+            "{}",
+            response_json(&repeat)
+        );
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), a_before);
+    }
+
+    #[tokio::test]
+    async fn edit_schematic_component_reports_the_rename_refusal_as_plan_blocked() {
+        let (_dir, a, b, b_saved) = project_with_b_numbered();
+        break_symbols(&b, &b_saved);
+        let symbols = symbols_of(&std::fs::read_to_string(&a).unwrap());
+        let row = &symbols[0].paths[0];
+        let a_before = std::fs::read_to_string(&a).unwrap();
+        let handler = crate::mcp::handler::McpHandler::new(crate::tools::ServerConfig {
+            auto_load_toolsets: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let response = handler
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "edit_schematic_component", "arguments": {
+                    "schematic": a, "uuid": symbols[0].uuid,
+                    "project": row.project, "instance_path": row.path,
+                    "new_reference": "R1"
+                }}
+            }))
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(response["isError"], true, "{response}");
+        let text = response["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["error"]["kind"], "plan_blocked", "{body}");
+        assert_eq!(
+            body["error"]["reasons"],
+            json!([format!("{}: its symbols cannot be read", b.display())]),
+            "{body}"
+        );
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), a_before);
+    }
+
+    #[test]
+    fn a_recursive_sheet_reference_blocks_a_reference_rename() {
+        let (_dir, a, b, _) = project_with_b_numbered();
+        add_sheet_reference(&b, "b.kicad_sch");
+        assert_rename_blocked(
+            &a,
+            &[format!(
+                "{}: referenced recursively from {}",
+                b.display(),
+                b.display()
+            )],
+        );
+    }
+
+    #[test]
+    fn a_missing_sheet_refuses_a_reference_rename_by_naming_it() {
+        let (_dir, a, b, _) = project_with_b_numbered();
+        std::fs::remove_file(&b).unwrap();
+        let a_before = std::fs::read_to_string(&a).unwrap();
+        let result = rename_on_a(&a, "R1");
+        let body = response_json(&result);
+        assert_eq!(
+            extract_error_kind(&result).as_deref(),
+            Some("invalid_argument"),
+            "ownership of an incomplete hierarchy is unproven: {body}"
+        );
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!("{}: not found", b.display())),
+            "{body}"
+        );
+        assert!(message.contains("Fix each listed file"), "{body}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), a_before);
     }
 
     fn project_references_of(dir: &Path, sheet: &str) -> Vec<String> {
