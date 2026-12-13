@@ -17,11 +17,28 @@ fn tools_dir() -> PathBuf {
 }
 
 fn tool_sources() -> Vec<(PathBuf, String)> {
-    let mut sources = std::fs::read_dir(tools_dir())
+    // A toolset may keep its handlers' helpers in a module directory
+    // (`tools/<toolset>/`); read one level of those too.
+    let entries = std::fs::read_dir(tools_dir())
         .expect("read tools source directory")
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .collect::<Vec<_>>();
+    let nested = entries
+        .iter()
+        .filter(|path| path.is_dir())
+        .flat_map(|dir| {
+            std::fs::read_dir(dir)
+                .expect("read tools module directory")
+                .flatten()
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let mut sources = entries
+        .into_iter()
+        .chain(nested)
+        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "rs"))
         .map(|path| {
             let source = std::fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));

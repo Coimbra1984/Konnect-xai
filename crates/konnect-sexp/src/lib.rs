@@ -10,6 +10,7 @@ pub mod paths;
 pub mod rename;
 pub mod schematic;
 pub mod transaction;
+pub mod variants;
 pub mod writer;
 
 pub use command::{

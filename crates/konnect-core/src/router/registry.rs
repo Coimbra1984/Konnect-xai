@@ -141,6 +141,12 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
         tool_count: 4,
     },
     ToolsetMeta {
+        name: "variants",
+        description: "KiCad 10 design variants: list, create, rename, delete, and set per-variant DNP and field overrides",
+        category: "schematic",
+        tool_count: 5,
+    },
+    ToolsetMeta {
         name: "manufacturing",
         description: "Design-to-fab pipeline: export Gerber+BOM+positions package, validate for fab house, estimate cost",
         category: "manufacturing",
@@ -193,6 +199,7 @@ fn build_tools_for(name: &str) -> Option<Vec<ToolDef>> {
         "design_review" => Some(design_review::tools()),
         "templates" => Some(templates::tools()),
         "manufacturing" => Some(manufacturing::tools()),
+        "variants" => Some(variants::tools()),
         _ => None,
     }
 }

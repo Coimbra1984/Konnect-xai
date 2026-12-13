@@ -12,8 +12,8 @@ Compatibility notes for removed or narrowed arguments are recorded in
 
 ## Overview
 
-- **21 toolsets** organized into 10 categories
-- **236 registered tools** + **7 always-visible meta-tools** = **243 total**
+- **22 toolsets** organized into 10 categories
+- **241 registered tools** + **7 always-visible meta-tools** = **248 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -28,7 +28,7 @@ and Windows servers do not.
 
 | Tool | Purpose |
 |------|---------|
-| `list_toolboxes` | List all 21 toolsets with category, tool count, and whether each is currently loaded. The LLM's starting point. |
+| `list_toolboxes` | List all 22 toolsets with category, tool count, and whether each is currently loaded. The LLM's starting point. |
 | `load_toolset` | Load a toolset by name to expose its tools in `tools/list`. Returns the list of tools added. |
 | `unload_toolset` | Unload a toolset to prune its tools from `tools/list`. Use when switching tasks to keep context small. |
 | `get_active_toolsets` | Return the currently loaded toolsets and how many tools each provides. |
@@ -233,6 +233,21 @@ and Windows servers do not.
 | `get_schematic_title_block` | Read one sheet file's title block: `title`, `date`, `revision`, `company`, `comment1`…`comment9` (`""` when absent) and `title_block_present`, from the saved file. Each sheet file has its own block; a sub-sheet does not inherit the root's. A block holding anything KiCad's title block does not is refused with `plan_blocked`. |
 | `set_schematic_title_block` | Set fields of one sheet file's title block. A string sets a field, `""` clears it, `null` or absent leaves it; unknown keys are refused. The block belongs to the file, so every instance of a reused sheet shows it and other files are untouched. Written in KiCad's own layout after `(paper …)` (an empty block is removed); every other byte is kept, and `kicad-cli sch upgrade --force` leaves the result unchanged. `date` is free text (non-`YYYY-MM-DD` adds a warning); newlines are allowed, other control characters refused. Repeating the call writes nothing (`changed: false`). Revision-checked write with readback. |
 
+
+### `variants` · 5 tools
+**Purpose:** KiCad 10 design variants: list, create, rename, delete, and set per-variant DNP and field overrides.
+**Source:** [`crates/konnect-core/src/tools/variants.rs`](crates/konnect-core/src/tools/variants.rs)
+
+| Tool | Description |
+|------|-------------|
+| `list_variants` | Read-only, from the saved files. Every variant name (`.kicad_pro` registry `schematic.variants` and schematic clauses) with its description, every component resolved for one variant (default when omitted) with what the variant overrides, and diagnostics: registry/clause mismatches, orphan clauses, disagreeing units, overrides of missing fields, unloadable tokens, case-only name collisions. Names are case-sensitive. |
+| `create_variant` | Register a variant (and optional description) in the `.kicad_pro`, as KiCad's selector does; no schematic clause. Existing name with the same or no description: no-op (`already_exists`). Case-only duplicates and the reserved names `< Default >`/`Default` are refused. |
+| `edit_variant` | Rename a variant and/or change its description. A rename rewrites the registry entry and every clause of the current project in every sheet in one transaction; literal mentions of the old name are reported, not rewritten. A finished rename repeated is a no-op (`already_renamed`). |
+| `delete_variant` | Remove the registry entry and every clause of the current project. An absent name is a no-op (`already_absent`); a case-only match is refused naming the existing spelling. |
+| `set_variant_component_state` | Batch (≤200, all or nothing): per variant and reference, `dnp` `yes`/`no`/`inherit` and field overrides (`null`/`""` drops one). Normalized like KiCad: values equal to the base are not stored, empty clauses are removed. Every unit and sheet instance carrying the reference is changed; duplicate annotations are refused. |
+
+All write tools refuse while KiCad has the project open (`conflict`), refuse unloadable clause tokens (`plan_blocked`), and write only after kicad-cli has loaded the planned files and exported the touched variants' BOMs as predicted (`editor_unavailable` without kicad-cli). The board is not changed: run Update PCB from Schematic in KiCad afterwards.
+
 ---
 
 ## PCB
@@ -333,10 +348,10 @@ and Windows servers do not.
 | `export_pdf` | Export PCB layers to one PDF, optionally in black and white. Accepts canonical layer names and saved-board aliases. Omitted or empty `layers` selects F.Cu, F.Paste, F.SilkS, F.Mask, and Edge.Cuts. The response includes `layers_used`. |
 | `export_svg` | Export PCB layers to one SVG, optionally in black and white. Uses the same front-view defaults as `export_pdf` and returns `layers_used`. |
 | `export_3d` | Export the PCB as a 3D model using kicad-cli, with explicit control over unspecified footprint models. |
-| `export_bom` | Generate KiCad 10's CSV Bill of Materials from schematic fields. |
+| `export_bom` | Generate KiCad 10's CSV Bill of Materials from schematic fields. Optional `variant` exports one design variant (exact name, checked against the project). |
 | `export_netlist` | Export IPC-D-356 (`ipc` or `ipcd356`) from a saved PCB, or a KiCad netlist (`kicad`, default) from the explicit schematic or same-stem schematic sibling. The response identifies the file read in `source`. |
 | `export_specctra_dsn` | Export a deterministic, revision-bound Specctra DSN plus reverse manifest from a supported live KiCad board. The Rust exporter is the default. On KiCad 10, explicitly set `native_bridge_mode` to `prefer` or `require` for the optional authenticated ActionPlugin native exporter. Preserves locked straight tracks and through vias as fixed wiring; refuses unlocked routing, arcs, unsupported geometry, or incomplete rules. |
-| `export_position_file` | Generate a component placement (pick-and-place) position file for SMT assembly. |
+| `export_position_file` | Generate a component placement (pick-and-place) position file for SMT assembly. Optional `variant` exports that design variant without its DNP parts; refused unless the saved board carries the variant as the schematic resolves it (Update PCB from Schematic first). |
 | `export_dxf` | Export the PCB to DXF, one file per requested layer, using kicad-cli. `layers` is required — there is no all-layers default. For mechanical CAD interchange. |
 | `export_gencad` | Export the PCB in GenCAD format using kicad-cli. |
 | `export_ipc2581` | Export the PCB in IPC-2581 format using kicad-cli — a unified fab/assembly/test data format. |
@@ -481,7 +496,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 
 | Tool | Description |
 |------|-------------|
-| `export_manufacturing_package` | Generate Gerbers, drill, fab-house BOM, and pick-and-place. JLCPCB assembly requires the exact board open with IPC enabled: native pad-box midpoints and board exports share a stable live snapshot, then versioned CPL corrections apply. Geometry and correction evidence remain separate; Component Placements preview is required. |
+| `export_manufacturing_package` | Generate Gerbers, drill, fab-house BOM, and pick-and-place. JLCPCB assembly requires the exact board open with IPC enabled: native pad-box midpoints and board exports share a stable live snapshot, then versioned CPL corrections apply. Geometry and correction evidence remain separate; Component Placements preview is required. Optional `variant` makes BOM and positions that design variant's, after checking the board against the schematic. |
 | `validate_for_manufacturing` | Check the saved board outline, project minimum track width, footprints, and native DRC before ordering. Unconnected items block readiness and schematic parity requires review. |
 | `estimate_cost` | Estimate fabrication and assembly. JLCPCB pricing uses local catalog unit prices for LCSC IDs from saved PCB fields or UUID-linked root schematic components, reports fallback references and counts known Extended feeder fees once per part number. The model compares the saved Edge.Cuts bounding box with 100 × 100 mm, reports unknown dimensions when it cannot read the outline bounds, and excludes quantity discounts, attrition and shipping. |
 

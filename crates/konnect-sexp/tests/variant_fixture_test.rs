@@ -50,11 +50,18 @@ fn fixture_carries_the_verified_variant_clause() {
     );
 }
 
+/// The hand-authored top-level key is the legacy example (see README); KiCad
+/// 10 keeps the registry under `schematic.variants`.
 #[test]
-fn project_file_registers_the_variant_name() {
+fn project_file_keeps_the_legacy_registry_location() {
     let pro = std::fs::read_to_string(fixture("ecc83-pp.kicad_pro")).unwrap();
     let json: serde_json::Value = serde_json::from_str(&pro).unwrap();
     assert_eq!(json["variants"], serde_json::json!(["Lite"]));
+    assert!(json.pointer("/schematic/variants").is_none());
+    let gui = std::fs::read_to_string(fixture("gui-10.0.8/lite-full.kicad_pro")).unwrap();
+    let gui: serde_json::Value = serde_json::from_str(&gui).unwrap();
+    assert!(gui.get("variants").is_none());
+    assert_eq!(gui["schematic"]["variants"][1]["name"], "Lite");
 }
 
 /// Golden facts from the kicad-cli adjudication, pinned so a fixture edit

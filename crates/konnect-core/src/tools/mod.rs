@@ -79,6 +79,7 @@ pub mod templates;
 mod title_block;
 #[cfg(test)]
 mod title_block_tests;
+pub mod variants;
 pub mod verification;
 
 use crate::mcp::protocol::{CallToolResult, McpToolDescription};

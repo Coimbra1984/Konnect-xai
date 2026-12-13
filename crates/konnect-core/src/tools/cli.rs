@@ -1757,6 +1757,9 @@ pub struct BomOptions<'a> {
     pub group_by: Option<&'a str>,
     /// Drop Do-Not-Populate symbols.
     pub exclude_dnp: bool,
+    /// Export this design variant (KiCad 10). kicad-cli does not check the
+    /// name: callers validate it against the project first.
+    pub variant: Option<&'a str>,
 }
 
 /// Argument vector for the BOM export, factored out so the flags can be
@@ -1787,6 +1790,10 @@ fn bom_args_with_ref_range_delimiter<'a>(
     }
     if options.exclude_dnp {
         args.push("--exclude-dnp");
+    }
+    if let Some(variant) = options.variant {
+        args.push("--variant");
+        args.push(variant);
     }
     if let Some(delimiter) = ref_range_delimiter {
         args.push("--ref-range-delimiter");
@@ -2160,6 +2167,7 @@ pub async fn export_3d(
 
 /// Argument vector for position export, factored out so the public options can
 /// be regression-tested without a kicad-cli installation.
+#[cfg(test)]
 fn position_args<'a>(
     output: &'a str,
     pcb: &'a str,
@@ -2167,6 +2175,18 @@ fn position_args<'a>(
     units: &'a str,
     side: &'a str,
     exclude_dnp: bool,
+) -> Vec<&'a str> {
+    position_args_with_variant(output, pcb, format, units, side, exclude_dnp, None)
+}
+
+fn position_args_with_variant<'a>(
+    output: &'a str,
+    pcb: &'a str,
+    format: &'a str,
+    units: &'a str,
+    side: &'a str,
+    exclude_dnp: bool,
+    variant: Option<&'a str>,
 ) -> Vec<&'a str> {
     let mut args = vec![
         "pcb", "export", "pos", "--output", output, "--format", format, "--side", side,
@@ -2179,6 +2199,10 @@ fn position_args<'a>(
     }
     if exclude_dnp {
         args.push("--exclude-dnp");
+    }
+    if let Some(variant) = variant {
+        args.push("--variant");
+        args.push(variant);
     }
     args.push(pcb);
     args
@@ -2198,7 +2222,7 @@ pub async fn export_position_file(
     units: &str,
     side: &str,
 ) -> Result<()> {
-    export_position_file_with_options(cli, pcb, output, format, units, side, false).await
+    export_position_file_with_options(cli, pcb, output, format, units, side, false, None).await
 }
 
 /// Export a position file while asking KiCad to omit DNP footprints. Kept
@@ -2212,9 +2236,37 @@ pub(crate) async fn export_position_file_excluding_dnp(
     units: &str,
     side: &str,
 ) -> Result<()> {
-    export_position_file_with_options(cli, pcb, output, format, units, side, true).await
+    export_position_file_with_options(cli, pcb, output, format, units, side, true, None).await
 }
 
+/// Export the position file of one design variant (KiCad 10). kicad-cli
+/// reads the board's own variant data and does not check the name: callers
+/// validate the name and the board's variant state first.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn export_position_file_for_variant(
+    cli: &str,
+    pcb: &Path,
+    output: &Path,
+    format: &str,
+    units: &str,
+    side: &str,
+    exclude_dnp: bool,
+    variant: &str,
+) -> Result<()> {
+    export_position_file_with_options(
+        cli,
+        pcb,
+        output,
+        format,
+        units,
+        side,
+        exclude_dnp,
+        Some(variant),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn export_position_file_with_options(
     cli: &str,
     pcb: &Path,
@@ -2223,6 +2275,7 @@ async fn export_position_file_with_options(
     units: &str,
     side: &str,
     exclude_dnp: bool,
+    variant: Option<&str>,
 ) -> Result<()> {
     let staging = export_staging_dir(output)?;
     let staged = staging.path().join(
@@ -2230,13 +2283,14 @@ async fn export_position_file_with_options(
             .file_name()
             .context("position output has no file name")?,
     );
-    let args = position_args(
+    let args = position_args_with_variant(
         staged.to_str().unwrap_or(""),
         pcb.to_str().unwrap_or(""),
         format,
         units,
         side,
         exclude_dnp,
+        variant,
     );
     run_cli(cli, &args, LONG_TIMEOUT).await?;
     publish_verified_file(&staged, output, "position file", &staging).await?;
@@ -3650,6 +3704,23 @@ mod gerber_export_tests {
 mod position_export_tests {
     use super::*;
 
+    #[test]
+    fn a_variant_reaches_kicad_cli_before_the_board() {
+        let args = position_args_with_variant(
+            "/out/pos.csv",
+            "/b.kicad_pcb",
+            "csv",
+            "mm",
+            "both",
+            true,
+            Some("SEITE"),
+        );
+        assert_eq!(flag(&args, "--variant"), Some("SEITE"));
+        assert_eq!(args.last().copied(), Some("/b.kicad_pcb"));
+        let default = position_args("/out/pos.csv", "/b.kicad_pcb", "csv", "mm", "both", true);
+        assert!(!default.contains(&"--variant"));
+    }
+
     fn flag<'a>(args: &'a [&str], name: &str) -> Option<&'a str> {
         args.iter()
             .position(|argument| *argument == name)
@@ -3790,6 +3861,7 @@ mod bom_export_tests {
             labels: Some("Refs,Value,Footprint,MPN,Qty"),
             group_by: Some("Value,Footprint"),
             exclude_dnp: false,
+            variant: None,
         };
         let args = bom_args("/out/bom.csv", "/tmp/board.kicad_sch", &options);
         let flag = |name: &str| {
@@ -3820,6 +3892,22 @@ mod bom_export_tests {
 
         let off = BomOptions::default();
         assert!(!bom_args("/out/bom.csv", "/s.kicad_sch", &off).contains(&"--exclude-dnp"));
+    }
+
+    /// A design variant reaches kicad-cli as `--variant <name>`, and only
+    /// when one is named: without it the default variant is exported.
+    #[test]
+    fn variant_is_passed_only_when_named() {
+        let lite = BomOptions {
+            variant: Some("Lite"),
+            ..Default::default()
+        };
+        let args = bom_args("/out/bom.csv", "/s.kicad_sch", &lite);
+        let at = args.iter().position(|a| *a == "--variant").unwrap();
+        assert_eq!(args[at + 1], "Lite");
+        assert_eq!(args.last().copied(), Some("/s.kicad_sch"));
+        let default = bom_args("/out/bom.csv", "/s.kicad_sch", &BomOptions::default());
+        assert!(!default.contains(&"--variant"));
     }
 
     /// Defaults must reproduce the previous argv exactly, so a caller that

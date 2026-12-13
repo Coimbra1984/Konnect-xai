@@ -705,6 +705,7 @@ fn backticked_tool_names_in_prose_exist_in_the_registry() {
         "pin_y",
         "orientation_degrees",
         "tool_name",
+        "board_only",
         "footprint_path",
         "hot_swap",
         "exclude_from_pos_files",
