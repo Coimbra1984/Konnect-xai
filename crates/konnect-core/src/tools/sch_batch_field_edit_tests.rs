@@ -502,3 +502,42 @@ fn commit_failures_carry_the_batch_outcome() {
     assert_eq!(response["outcome"]["written"], false, "{response}");
     assert_eq!(response["outcome"]["applied"], json!([]), "{response}");
 }
+
+// B2: a structural item without a reference is refused, naming that key.
+#[tokio::test]
+async fn a_structural_item_needs_a_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sheet(&dir, SHEET);
+    let response = assert_batch_refused(
+        &path,
+        json!([{"reference": "U1", "value": "LM2904"}, {"remove_fields": ["MPN"]}]),
+        "invalid_argument",
+        1,
+    )
+    .await;
+    assert_eq!(
+        response["error"]["field"], "edits[1].reference",
+        "{response}"
+    );
+}
+
+// B1: a plain field item lands in the same verified write as a structural one.
+#[tokio::test]
+async fn a_plain_item_lands_beside_a_structural_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sheet(&dir, SHEET);
+    let result = batch(
+        &path,
+        json!([
+            {"reference": "R1", "value": "22k"},
+            {"reference": "U1", "remove_fields": ["MPN"]}
+        ]),
+    )
+    .await;
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(body(&result)["outcome"]["applied"], json!([0, 1]));
+    let after = read(&path);
+    assert!(after.contains("(property \"Value\" \"22k\""));
+    assert!(!after.contains("MPN-679-U1"));
+    assert!(after.contains("MPN-679-R1"));
+}
