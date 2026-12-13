@@ -79,6 +79,41 @@ No tool is added.
   schema already rejects the unknown key at dispatch; the handler repeats it
   for direct calls).
 
+## Unreleased: field removal and rename in `batch_edit_schematic_components` (#210)
+
+`batch_edit_schematic_components` accepts `remove_fields` and `rename_fields`
+on each edit item, with `edit_schematic_component`'s rules and readback. It no
+longer refuses those keys.
+
+- Same refusals as the single tool: `invalid_argument` for mandatory or
+  `ki_*` names, bad new names, chains and swaps, a name also set in the item's
+  `fields`, malformed shapes, and a rename where neither name is present;
+  `plan_blocked` for a rename onto an existing field and for a field a KiCad 10
+  variant overrides. The `plan_blocked` error names
+  `batch_edit_schematic_components` as its `operation`. A parse error names
+  `edits[i].remove_fields` or `edits[i].rename_fields`.
+- **Contract: a batch with any item carrying `remove_fields` or
+  `rename_fields` is all-or-nothing**, as a batch with a native attribute
+  already is. Any refused item (malformed, not found, a refused field, a
+  structural refusal) writes nothing and lists the item in
+  `outcome.failures`. Batches without either keep the per-item contract.
+- A component edited this way must be named by exactly one item; another item
+  naming the same reference is `invalid_argument` naming `edits`.
+- Those components are bound by uuid (two unannotated symbols sharing a unit
+  number are `ambiguous_target`) and read back before and after the write:
+  removed and old names absent on every unit, each renamed field with the
+  original's value and placement, every other original field unchanged.
+- Repeating the batch is a no-op (`already_absent`, `already_renamed`,
+  `outcome.written: false`).
+- New response key `field_edits`, one entry per structural item:
+  `index`, `reference`, `removed_fields`, `renamed_fields`, `already_absent`,
+  `already_renamed`, `text_variable_references`, `units` (readback).
+- Behavior change for native-attribute batches: a verified-commit failure now
+  carries the batch `outcome`. A refusal before the write is
+  `status: failed`, `written: false`; a failed readback after the write keeps
+  `mutation_outcome_uncertain` and adds `status: uncertain`, `written: null`
+  and an unsafe retry. Before, these errors had no `outcome`.
+
 ## Unreleased: `rename_schematic_net_label` (#37)
 
 New tool in `sch_batch`, which grows from 12 to 13 tools (`sch_wiring`, where

@@ -14,7 +14,6 @@ use konnect_sexp::{escaped_string, parse_sexp};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-const OPERATION: &str = "edit_schematic_component";
 const REMOVE: &str = "remove_fields";
 const RENAME: &str = "rename_fields";
 
@@ -396,23 +395,25 @@ impl FieldEditPlan {
     }
 }
 
-pub(super) fn plan_blocked(reasons: Vec<String>) -> CallToolResult {
-    let message = format!("{OPERATION} wrote nothing: {}", reasons.join("; "));
+pub(super) fn plan_blocked(operation: &str, reasons: Vec<String>) -> CallToolResult {
+    let message = format!("{operation} wrote nothing: {}", reasons.join("; "));
     CallToolResult::error_kind(
         ToolErrorKind::PlanBlocked {
-            operation: OPERATION.to_owned(),
+            operation: operation.to_owned(),
             reasons,
         },
         message,
     )
 }
 
-/// Plan the request against the bound unit blocks of `reference`.
+/// Plan the request against the bound unit blocks of `reference`. A
+/// `plan_blocked` refusal names `operation`, the tool the caller invoked.
 pub(super) fn plan_field_edits(
     content: &str,
     reference: &str,
     blocks: &[(usize, usize)],
     request: &FieldEditRequest,
+    operation: &str,
 ) -> anyhow::Result<Result<FieldEditPlan, CallToolResult>> {
     let units = blocks
         .iter()
@@ -490,7 +491,7 @@ pub(super) fn plan_field_edits(
     if !blocked.is_empty() {
         blocked.sort();
         blocked.dedup();
-        return Ok(Err(plan_blocked(blocked)));
+        return Ok(Err(plan_blocked(operation, blocked)));
     }
     Ok(Ok(plan))
 }

@@ -429,30 +429,6 @@ async fn batch_refuses_power_symbol_value_change() {
     }
 }
 
-// A9: batch items asking for structural edits are refused, not ignored.
-#[tokio::test]
-async fn batch_refuses_remove_and_rename_keys() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = sheet(&dir, SHEET);
-    for key in ["remove_fields", "rename_fields"] {
-        let value = if key == "remove_fields" {
-            json!(["MPN"])
-        } else {
-            json!({"MPN": "X"})
-        };
-        let result = call(
-            "batch_edit_schematic_components",
-            &path,
-            json!({"edits": [{"reference": "R1", "value": "1k", key: value}]}),
-        )
-        .await;
-        assert!(result.is_error, "{result:?}");
-        let error = body(&result)["error"].clone();
-        assert_eq!(error["kind"], "invalid_argument", "{error}");
-        assert_eq!(read(&path), SHEET);
-    }
-}
-
 // Remove/rename refuse the UUID selector like every other field edit.
 #[tokio::test]
 async fn uuid_selector_refuses_structural_edits() {
