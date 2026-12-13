@@ -176,7 +176,8 @@ request needs hosted KiCad acceptance evidence.
 
 The existing Windows workflow verifies and installs the official KiCad 10.0.5
 installer and continues to gate publication. The [macOS and Linux workflow](../.github/workflows/e2e-kicad-unix.yml)
-uses KiCad 10.0.8 on macOS arm64 and Ubuntu 24.04 x64 and arm64. The macOS lane
+uses KiCad 10.0.8 on macOS arm64 and 10.0.9 on Ubuntu 24.04 x64 and arm64
+(the macOS DMG for 10.0.9 was not published yet). The macOS lane
 verifies the official DMG checksum and falls back to the matching upstream
 source commit for demos. The Ubuntu lanes install exact versions from the
 official KiCad stable PPA; if it supersedes the pinned packages, update the

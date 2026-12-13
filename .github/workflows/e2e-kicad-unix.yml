@@ -82,10 +82,11 @@ jobs:
           {
             echo "KICAD10_SYMBOL_DIR=$symbols"
             echo "KICAD_CLI=$install/KiCad.app/Contents/MacOS/kicad-cli"
+            echo "KICAD_EXPECTED_VERSION=10.0.8"
             echo "KICAD_DEMOS=$install/demos"
           } >> "$GITHUB_ENV"
 
-      - name: Install KiCad 10.0.8 on Ubuntu
+      - name: Install KiCad 10.0.9 on Ubuntu
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -100,7 +101,7 @@ jobs:
             test "$attempt" -lt 3 || exit 1
             sleep $((attempt * 30))
           done
-          version=10.0.8~ubuntu24.04.1
+          version=10.0.9~ubuntu24.04.1
           for attempt in 1 2 3; do
             if sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends \
               "kicad=$version" "kicad-demos=$version" "kicad-symbols=$version" \
@@ -111,6 +112,7 @@ jobs:
             sleep $((attempt * 30))
           done
           echo "KICAD_CLI=/usr/bin/kicad-cli" >> "$GITHUB_ENV"
+          echo "KICAD_EXPECTED_VERSION=10.0.9" >> "$GITHUB_ENV"
           echo "KICAD_DEMOS=/usr/share/kicad/demos" >> "$GITHUB_ENV"
 
       - name: Verify installed KiCad version and expose its CLI
@@ -118,7 +120,7 @@ jobs:
         run: |
           version=$("$KICAD_CLI" --version)
           echo "KiCad $version at $KICAD_CLI"
-          test "$version" = 10.0.8
+          test "$version" = "$KICAD_EXPECTED_VERSION"
           dirname "$KICAD_CLI" >> "$GITHUB_PATH"
           echo "KiCad demos at $KICAD_DEMOS"
 
