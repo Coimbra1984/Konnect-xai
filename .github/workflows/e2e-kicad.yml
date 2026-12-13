@@ -37,6 +37,11 @@ jobs:
 
       - run: rustup toolchain install --no-self-update
 
+      # The windows-2025-vs2026 image (20261207) no longer ships `unzip`,
+      # which install-action needs to unpack protoc.
+      - name: Install unzip (Windows)
+        shell: pwsh
+        run: choco install unzip --yes --no-progress
       - uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
         with:
           tool: protoc@3.23.4
