@@ -152,6 +152,37 @@ reports the rounded length.
 fields are unchanged; pin coordinates and `orientation_degrees` already
 included the mirror.
 
+## Unreleased: reference rename refuses unreadable sheets with `plan_blocked` (#203)
+
+`edit_schematic_component` with `uuid` and `new_reference` already refused,
+and wrote nothing, when a sheet of the project could not be read. The
+refusal was a plain error with no kind, "Could not verify the selected
+project files. Inspect them before retrying.", which named no sheet.
+
+It is now structured the way `annotate_schematic`'s refusal is (#189):
+
+- `isError: true`, `error.kind: "plan_blocked"`,
+  `error.operation: "edit_schematic_component"`, and `error.reasons` with one
+  `"<sheet path>: <why>"` entry per sheet, from the same set as #189
+  (`not found`, `cannot be read`, `is not a KiCad schematic`,
+  `its symbols cannot be read`, `referenced recursively from <parent sheet>`,
+  `nested deeper than 20 sheets below <parent sheet>`). The list can name
+  the target sheet itself, for example when it is referenced recursively.
+- The message lists the sheets, says the target is unchanged, says how to
+  fix each kind, and says to repeat the call afterwards. No `outcome` is
+  attached to this refusal.
+- A rename to the reference the instance already holds is refused the same
+  way while a sheet is unreadable, because the instance path cannot be
+  confirmed.
+
+Unchanged: when the sheet makes the project's ownership of the schematic
+unprovable (typically a missing or unparseable sheet), the call still returns
+the #189 ownership refusal, `invalid_argument` on `project`, which lists the
+files. A target whose content changes between two reads during the call, but
+still parses, still returns the plain "Could not verify the selected project
+files" error; a target that becomes unreadable in that window is listed in
+`error.reasons` instead.
+
 ## Unreleased: annotation refuses while another sheet is unreadable (#189)
 
 `annotate_schematic` reserves the numbers used on the project's other sheets.
