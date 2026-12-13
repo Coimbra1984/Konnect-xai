@@ -29,7 +29,10 @@ if [ -n "$leaked" ]; then
   exit 1
 fi
 
-locks="$(find "$state/locks" -name '*.lock' 2>/dev/null | wc -l | tr -d ' ')"
+locks=0
+if [ -d "$state/locks" ]; then
+  locks="$(find "$state/locks" -name '*.lock' | wc -l | tr -d ' ')"
+fi
 if [ "$locks" -eq 0 ]; then
   echo "error: no lock files under $state/locks; the tests never used the isolated state directory" >&2
   exit 1
