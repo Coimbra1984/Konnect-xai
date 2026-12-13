@@ -132,7 +132,7 @@ Batch-only rules:
     must survive, so a removal that took a neighbour with it is caught.
   - An attribute-only intent keeps today's expectation.
 - When the batch text equals the original, nothing is committed; structural
-  items are read back from the file for `units`.
+  items are read back from that unchanged text for `units`.
 - Commit failures carry the batch `outcome`: a prospective mismatch or any
   refusal before the write is `status: failed`, `written: false`, empty
   `applied`; a post-commit mismatch keeps `mutation_outcome_uncertain` with

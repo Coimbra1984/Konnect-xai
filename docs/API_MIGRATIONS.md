@@ -117,9 +117,11 @@ longer refuses those keys.
   that `fields` or `field_placements` names in another case (`fields.part`
   next to a rename to `Part`), two rename targets that differ only in case
   (`{MPN: Part, LCSC: part}`), and a target matching another rename's source
-  in another case are now `invalid_argument` too. Before, the
-  exact-case check let `fields` create a second field that differs from the
-  renamed one only in case, which the rename collision rule refuses.
+  in another case are now `invalid_argument` too. The last was already
+  refused as `plan_blocked`; only its kind changes. Before, the first two
+  let one call leave two fields that differ only in case, which the rename
+  collision rule refuses. A plain `fields` entry can still create a case
+  variant of an existing field (https://github.com/takurot/Konnect-xai/issues/231).
 - Behavior change for native-attribute batches: a verified-commit failure now
   carries the batch `outcome`. A refusal before the write is
   `status: failed`, `written: false`; a failed readback after the write keeps

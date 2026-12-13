@@ -240,7 +240,7 @@ async fn overlapping_requests_are_refused() {
         json!({"reference": "R1", "rename_fields": {"MPN": "LCSC", "LCSC": "MPN"}}),
         json!({"reference": "R1", "rename_fields": {"MPN": "X", "X": "Y"}}),
         json!({"reference": "R1", "rename_fields": {"MPN": "Part", "LCSC": "part"}}),
-        json!({"reference": "R1", "rename_fields": {"MPN": "X", "x": "Y"}}),
+        json!({"reference": "R1", "rename_fields": {"MPN": "lcsc", "LCSC": "X"}}),
         json!({"reference": "R1", "remove_fields": ["MPN"], "fields": {"MPN": "v"}}),
         json!({"reference": "R1", "rename_fields": {"MPN": "X"}, "fields": {"X": "v"}}),
         json!({"reference": "R1", "rename_fields": {"MPN": "X"}, "fields": {"MPN": "v"}}),
