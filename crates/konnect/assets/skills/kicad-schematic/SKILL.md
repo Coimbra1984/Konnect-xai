@@ -228,6 +228,10 @@ custom field on every placed unit of each named component. `Reference`, `Value`,
 dedicated arguments or workflows for built-in fields. Inspect each result's
 “updated_units” and “created_units” counts, because a partially populated
 multi-unit component can report both.
+An edit item may also carry `remove_fields` (names) and `rename_fields`
+(`{old: new}`) with the same rules as `edit_schematic_component`. Any such
+item makes the batch all-or-nothing: one refused item writes nothing. Name
+each component edited this way in a single item.
 
 ### When to Use Batch vs Individual
 

@@ -14,7 +14,6 @@ use konnect_sexp::{escaped_string, parse_sexp};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-const OPERATION: &str = "edit_schematic_component";
 const REMOVE: &str = "remove_fields";
 const RENAME: &str = "rename_fields";
 
@@ -73,17 +72,25 @@ impl FieldEditRequest {
         Ok(Some(request))
     }
 
+    /// Rename targets compare case-insensitively, as collisions with existing
+    /// fields do: `{MPN: Part, LCSC: part}` would leave two fields that
+    /// differ only in case. A pair's own case-only rename is not a chain.
     fn check_internal_overlaps(&self) -> Result<(), CallToolResult> {
         let olds: BTreeSet<&str> = self.renames.iter().map(|(old, _)| old.as_str()).collect();
-        let mut news = BTreeSet::new();
-        for (_, new) in &self.renames {
-            if !news.insert(new.as_str()) {
+        let mut news: Vec<&str> = Vec::new();
+        for (old, new) in &self.renames {
+            if news.iter().any(|seen| seen.eq_ignore_ascii_case(new)) {
                 return Err(invalid_arg(
                     RENAME,
-                    &format!("two fields cannot both be renamed to '{new}'"),
+                    &format!("two fields cannot both be renamed to '{new}' (any case)"),
                 ));
             }
-            if olds.contains(new.as_str()) {
+            news.push(new);
+            if self
+                .renames
+                .iter()
+                .any(|(other, _)| other != old && other.eq_ignore_ascii_case(new))
+            {
                 return Err(invalid_arg(
                     RENAME,
                     &format!(
@@ -94,7 +101,7 @@ impl FieldEditRequest {
             }
         }
         for name in &self.removes {
-            if olds.contains(name.as_str()) || news.contains(name.as_str()) {
+            if olds.contains(name.as_str()) || news.contains(&name.as_str()) {
                 return Err(invalid_arg(
                     REMOVE,
                     &format!("'{name}' is also named in rename_fields"),
@@ -106,6 +113,8 @@ impl FieldEditRequest {
 
     /// Refuse a name this call also sets through `fields` or moves through
     /// `field_placements`: the order of the two edits would decide the result.
+    /// Names compare case-insensitively, as rename collisions do, because a
+    /// `fields` entry may create a field next to the renamed one.
     pub(super) fn check_against(
         &self,
         fields: Option<&Map<String, Value>>,
@@ -118,7 +127,7 @@ impl FieldEditRequest {
         );
         for (argument, name) in touched {
             for (other, map) in [("fields", fields), ("field_placements", placements)] {
-                if map.is_some_and(|map| map.contains_key(name)) {
+                if map.is_some_and(|map| map.keys().any(|key| key.eq_ignore_ascii_case(name))) {
                     return Err(invalid_arg(
                         argument,
                         &format!("'{name}' is also named in {other}; use separate calls"),
@@ -396,23 +405,25 @@ impl FieldEditPlan {
     }
 }
 
-pub(super) fn plan_blocked(reasons: Vec<String>) -> CallToolResult {
-    let message = format!("{OPERATION} wrote nothing: {}", reasons.join("; "));
+pub(super) fn plan_blocked(operation: &str, reasons: Vec<String>) -> CallToolResult {
+    let message = format!("{operation} wrote nothing: {}", reasons.join("; "));
     CallToolResult::error_kind(
         ToolErrorKind::PlanBlocked {
-            operation: OPERATION.to_owned(),
+            operation: operation.to_owned(),
             reasons,
         },
         message,
     )
 }
 
-/// Plan the request against the bound unit blocks of `reference`.
+/// Plan the request against the bound unit blocks of `reference`. A
+/// `plan_blocked` refusal names `operation`, the tool the caller invoked.
 pub(super) fn plan_field_edits(
     content: &str,
     reference: &str,
     blocks: &[(usize, usize)],
     request: &FieldEditRequest,
+    operation: &str,
 ) -> anyhow::Result<Result<FieldEditPlan, CallToolResult>> {
     let units = blocks
         .iter()
@@ -490,7 +501,7 @@ pub(super) fn plan_field_edits(
     if !blocked.is_empty() {
         blocked.sort();
         blocked.dedup();
-        return Ok(Err(plan_blocked(blocked)));
+        return Ok(Err(plan_blocked(operation, blocked)));
     }
     Ok(Ok(plan))
 }
