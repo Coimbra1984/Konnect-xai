@@ -40,11 +40,14 @@ pub(crate) enum LiveBoard<T> {
     /// build that does not implement the command at all, which establishes
     /// nothing about its editors either way.
     ///
-    /// Carries whether this process saw the board live earlier, because the
-    /// gates disagree about what to do with that and each says so itself.
+    /// Carries whether this process saw the board live earlier: both gates
+    /// then release the board only on clean-close evidence
+    /// (`authorize_file_fallback`).
+    /// `remedy` and `detail` are [`BoardBinding::Unserved`]'s.
     Unserved {
         absence: BoardEditorAbsence,
-        message: String,
+        remedy: String,
+        detail: String,
         observed_live: bool,
     },
     /// KiCad answered, and proved it holds neither this board nor any. Carries
@@ -97,10 +100,15 @@ where
 {
     let failure = match with_bound_board_ipc_classified(ctx, board_path, f).await? {
         Ok(BoardBinding::Bound(value)) => return Ok(LiveBoard::Answered(value)),
-        Ok(BoardBinding::Unserved { absence, message }) => {
+        Ok(BoardBinding::Unserved {
+            absence,
+            remedy,
+            detail,
+        }) => {
             return Ok(LiveBoard::Unserved {
                 absence,
-                message,
+                remedy,
+                detail,
                 observed_live: ctx.board_session.was_observed_live(board_path),
             })
         }
@@ -272,6 +280,72 @@ mod tests {
         let observed = observe(&ctx, &board, |_, _| Ok(())).await.unwrap();
 
         assert!(matches!(observed, LiveBoard::NeverReached(_)));
+    }
+
+    /// Test 12. KiCad's endpoint serves no board, and this process watched the
+    /// board live with its lock. Whether the file may be touched again is the
+    /// clean-close evidence, and every gate asks it the same way — so a read
+    /// and a file-only write no longer depend on which ran first.
+    #[tokio::test]
+    async fn an_unserved_endpoint_defers_to_the_clean_close_evidence() {
+        use crate::tools::board_source::{read_board, BoardRead, BoardSource};
+        use crate::tools::pcb_board::refuse_if_board_open_in_kicad;
+
+        let server = crate::test_support::MockIpcServer::spawn(
+            "unserved-after-observation",
+            crate::tools::board_source_contract_tests::no_board_editor_response,
+        );
+        for clean_close in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let requested = board(dir.path());
+            let ctx = ctx_talking_to(server.address().to_string());
+            let lock = konnect_sexp::writer::kicad_editor_lock_path(&requested).unwrap();
+            std::fs::write(&lock, "lock").unwrap();
+            ctx.board_session.observe_live(&requested);
+            if clean_close {
+                std::fs::remove_file(&lock).unwrap();
+            }
+
+            let guarded = refuse_if_board_open_in_kicad(&ctx, &requested, "test")
+                .await
+                .unwrap();
+            if clean_close {
+                assert!(
+                    guarded.is_none(),
+                    "a clean close releases the file to a file-only writer"
+                );
+            } else {
+                let refusal = guarded.expect("a lock left behind must refuse the file edit");
+                assert_eq!(
+                    crate::mcp::error::extract_error_kind(&refusal).as_deref(),
+                    Some("unsafe_file_fallback")
+                );
+            }
+        }
+
+        // The read side of the same clean close answers from the saved file,
+        // disclosing why, rather than calling the board lost.
+        let dir = tempfile::tempdir().unwrap();
+        let requested = board(dir.path());
+        let ctx = ctx_talking_to(server.address().to_string());
+        let lock = konnect_sexp::writer::kicad_editor_lock_path(&requested).unwrap();
+        std::fs::write(&lock, "lock").unwrap();
+        ctx.board_session.observe_live(&requested);
+        std::fs::remove_file(&lock).unwrap();
+        let BoardRead::Saved(saved) =
+            read_board(&ctx, &requested, BoardSource::Auto, "test", |_, _| Ok(()))
+                .await
+                .unwrap()
+        else {
+            panic!("a clean close must not be reported as a lost live board")
+        };
+        assert_eq!(saved.evidence()["reason"], "no_pcb_editor_at_endpoint");
+        // F5: the reason code stays; the detail says why the file is current.
+        assert!(
+            saved.detail().contains("clean close"),
+            "the release must be disclosed: {}",
+            saved.detail()
+        );
     }
 
     fn board(dir: &Path) -> std::path::PathBuf {

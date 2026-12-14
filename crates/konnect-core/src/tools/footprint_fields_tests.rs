@@ -1258,6 +1258,16 @@ async fn a_kicad_serving_no_board_editor_is_refused_without_touching_the_file() 
             "{status:?}: {:?}",
             result.content
         );
+        if matches!(status, kc::ApiStatusCode::AsUnhandled) {
+            let text = format!("{:?}", result.content);
+            assert!(
+                text.contains("no_pcb_editor_at_endpoint (AS_UNHANDLED)"),
+                "{text}"
+            );
+            assert!(text.contains("PCB Editor"), "{text}");
+            assert!(text.contains("fields.kicad_pcb"), "{text}");
+            assert!(text.contains("The board file was not modified."), "{text}");
+        }
         assert_eq!(std::fs::read_to_string(&board).unwrap(), saved);
     }
 }

@@ -201,8 +201,21 @@ async fn handle_export_manufacturing_package(
     // Establish native geometry before creating/publishing any output. Keep the
     // staging owner alive for every CLI board export, not just CPL.
     let snapshot = if is_jlcpcb && include_assembly {
-        match super::with_board_ipc_classified(ctx, &board, jlcpcb_midpoints::capture).await? {
-            Ok(snapshot) => Some(snapshot),
+        match super::with_bound_board_ipc_classified(ctx, &board, jlcpcb_midpoints::capture).await?
+        {
+            Ok(super::BoardBinding::Bound(snapshot)) => Some(snapshot),
+            Ok(super::BoardBinding::Unserved {
+                absence,
+                remedy,
+                detail,
+            }) => {
+                return Ok(super::unserved_result(
+                    absence,
+                    &remedy,
+                    detail,
+                    Some(MIDPOINT_REQUIREMENT),
+                ))
+            }
             Err(error) => return Ok(midpoint_failure(error)),
         }
     } else {
@@ -551,10 +564,14 @@ async fn handle_export_manufacturing_package(
     })
 }
 
+/// Why a JLCPCB assembly package needs the live board, and what was not done.
+const MIDPOINT_REQUIREMENT: &str = "JLCPCB assembly requires native midpoint geometry from the \
+     exact board open in KiCad with IPC enabled; no package was exported.";
+
 fn midpoint_failure(error: konnect_ipc::IpcFailure) -> CallToolResult {
     use crate::mcp::error::ToolErrorKind;
     use konnect_ipc::IpcFailure;
-    let message = format!("JLCPCB assembly requires native midpoint geometry from the exact board open in KiCad with IPC enabled; no package was exported. {error}");
+    let message = format!("{MIDPOINT_REQUIREMENT} {error}");
     match error {
         IpcFailure::Target { error, .. } => super::ipc_target_error_result(&error),
         IpcFailure::Unreachable(reason) => CallToolResult::error_kind(

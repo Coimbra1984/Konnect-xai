@@ -17,8 +17,9 @@ pub mod types;
 
 pub use client::{
     is_transport_unreachable, unreachable_reason, ApiStatusError, BoardTargetError,
-    IpcDocumentObservationError, IpcFailure, IpcSchematicIdentityUnsupported, KiCadIpcClient,
-    PingOutcome, TransportUnreachable, UnreachableReason,
+    IpcDocumentObservationError, IpcEditorDocumentsUnavailable, IpcFailure,
+    IpcSchematicIdentityUnsupported, KiCadIpcClient, PingOutcome, TransportUnreachable,
+    UnreachableReason,
 };
 pub use endpoint::redact_endpoint;
 pub use socket::{candidate_socket_paths, detect_ipc_address};

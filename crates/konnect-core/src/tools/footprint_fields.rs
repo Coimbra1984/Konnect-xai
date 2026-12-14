@@ -1317,9 +1317,7 @@ async fn handle_edit_footprint_fields(
     .await?;
     let outcome = match observed {
         LiveBoard::Answered(outcome) => outcome,
-        LiveBoard::Unserved { message, .. } | LiveBoard::Rejected(message) => {
-            return Ok(editor_unavailable(&message))
-        }
+        LiveBoard::Rejected(message) => return Ok(editor_unavailable(&message)),
         other => {
             return match board_write_route(&board, OPERATION, other) {
                 BoardWrite::File(reason) => run_file(&board, &edits, dry_run, &reason),

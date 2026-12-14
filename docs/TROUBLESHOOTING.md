@@ -177,6 +177,36 @@ that board open and a tool still refuses, the error you get back is the tool's
 own reason — "a polygon needs at least 3 points", "requested board … is not open
 in KiCAD" — and it names what to change about the request.
 
+## PCB Editor not open / KiCad running with only the project manager
+
+A board tool answers "KiCad is running, but no PCB Editor is reachable at this
+IPC endpoint (GetOpenDocuments: AS_UNHANDLED)". KiCad's project manager answers
+IPC, but board commands need its PCB Editor, and none is open. Tools that
+return a structured error report `error.kind: "editor_unavailable"` with
+`reason: "no_pcb_editor_at_endpoint (AS_UNHANDLED)"`; `open_project` reports the
+same text in `open_boards_error` and `requested_check_error`, and
+`requested_open: null`.
+
+Open the board in KiCad's PCB Editor (open its project in the project manager
+first if needed) and retry. Konnect cannot do this for you: KiCad 10.0.8's IPC
+API has no command that opens a board, and `launch_kicad_ui` does not start a
+second KiCad (see below).
+
+If the message says that a lock file shows an editor *outside this endpoint*
+may hold the board, a standalone `pcbnew` (or another KiCad) has the board
+open. It is not reachable over IPC: the project manager owns the endpoint, and
+the standalone editor gets none. Close that editor, then open the board from
+the KiCad project manager and retry. While that lock is present, tools that
+edit the saved board or its `.kicad_pro` refuse with
+`unsafe_file_fallback` / `kicad_lock_present`, because the editor's next save
+would overwrite the edit.
+
+`launch_kicad_ui` never starts a second KiCad while one is running (a process
+named `kicad`, `pcbnew` or `eeschema`, or an endpoint that answers Ping). A
+second `kicad` reopens the last project without a prompt, even while another
+KiCad holds it. It answers `launched: false, already_running: true` with a
+note on what to open by hand.
+
 ## KiCad is running, but `ipc_failure` says it did not answer
 
 `check_kicad_ui` and `open_project` report `ipc_failure` as
@@ -284,8 +314,9 @@ on".
 
 The warning covers that helper, which is every tool that falls back to a file.
 It is not a global "IPC failed" log: the health tools (`check_kicad_ui`,
-`launch_kicad_ui`) and `get_project_info` dial KiCad directly and report the
-outcome in their own response — `ipc_responsive`, `connected` — rather than
+`launch_kicad_ui`, which also checks for a running KiCad before it starts one)
+and `get_project_info` dial KiCad directly and report the outcome in their own
+response — `ipc_responsive`, `connected` — rather than
 falling back to anything, so read those fields instead of looking for a
 warning. `check_kicad_ui` and `open_project` also say why in `ipc_failure`
 (previous section). A KiCad that *answered and refused* is not warned about anywhere; that
