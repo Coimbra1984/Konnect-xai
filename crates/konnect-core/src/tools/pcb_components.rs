@@ -11,8 +11,8 @@ use crate::tools::library::{footprint_lib_nickname_for_dir, is_lib_id, resolve_f
 use crate::tools::pcb_board::{attempt_ipc_write, BoardWrite};
 use crate::tools::pcb_saved_reads;
 use crate::tools::{
-    get_path, require_array, require_f64, require_str, require_u64, with_board_ipc_classified,
-    ToolContext, ToolDef,
+    get_path, require_array, require_f64, require_str, require_u64,
+    with_bound_board_ipc_classified, BoardBinding, ToolContext, ToolDef,
 };
 use anyhow::Context;
 use konnect_ipc::client::KiCadIpcClient;
@@ -31,8 +31,18 @@ use std::path::{Path, PathBuf};
 macro_rules! ipc {
     ($ctx:expr, $args:expr, |$c:ident| $body:expr) => {{
         let requested_board = get_path($args, "board")?;
-        match with_board_ipc_classified($ctx, &requested_board, move |$c, _| $body).await? {
-            Ok(v) => v,
+        match with_bound_board_ipc_classified($ctx, &requested_board, move |$c, _| $body).await? {
+            Ok(BoardBinding::Bound(v)) => v,
+            // KiCad served no board: the typed refusal, naming what to open.
+            Ok(BoardBinding::Unserved {
+                absence,
+                remedy,
+                detail,
+            }) => {
+                return Ok(crate::tools::unserved_result(
+                    absence, &remedy, detail, None,
+                ))
+            }
             // Only an unreachable transport justifies "KiCAD must be running".
             // This used to say it for every failure, so a tool that refused a
             // request on its merits — "a polygon needs at least 3 points" —
@@ -1107,7 +1117,7 @@ enum FootprintPlacementUpdate {
 /// The handlers have to tell a caller's mistake — a reference that is not on
 /// this board — from a board Konnect declines to edit, from a genuine I/O
 /// failure, and report each differently. Deciding that by matching on the
-/// error's message text is exactly what [`with_board_ipc_classified`]'s contract
+/// error's message text is exactly what [`with_bound_board_ipc_classified`]'s contract
 /// forbids two screens up, and it left every case except the missing
 /// reference surfacing as an unstructured `handler_error` (#194's class).
 #[derive(Debug)]
@@ -2947,7 +2957,7 @@ async fn confirm_live_value(
     value: &str,
 ) -> anyhow::Result<CallToolResult> {
     let lookup = reference.to_string();
-    let read = with_board_ipc_classified(ctx, board, move |c, document| {
+    let read = with_bound_board_ipc_classified(ctx, board, move |c, document| {
         Ok(c.list_footprints_in(document)?
             .into_iter()
             .filter(|fp| fp.reference == lookup)
@@ -2955,7 +2965,17 @@ async fn confirm_live_value(
     })
     .await?;
     let problem = match read {
-        Ok(matches) => match matches.as_slice() {
+        // The write was sent, so an endpoint that now serves no board leaves
+        // its outcome unknown — `ipc_uncertain`, as any failed read-back.
+        // Only what KiCad observed: the remedy's "retry" would contradict the
+        // "do not repeat the mutation" of an uncertain outcome.
+        Ok(BoardBinding::Unserved {
+            absence, detail, ..
+        }) => format!(
+            "reading it back failed: KiCad {} ({detail})",
+            absence.observed()
+        ),
+        Ok(BoardBinding::Bound(matches)) => match matches.as_slice() {
             [fp] if fp.value == value => return Ok(live_edit_result(fp, true)),
             [fp] => format!("KiCad reports Value {:?}", fp.value),
             [] => "the footprint was not found".to_string(),
@@ -3775,10 +3795,23 @@ async fn handle_get_component_pads(
     // answer about a stale board while the writers in this toolset act on the
     // live one. The file stays the fallback for an offline session.
     let ipc_reference = reference.clone();
-    let live = with_board_ipc_classified(ctx, &board_path, move |c, document| {
+    let live = with_bound_board_ipc_classified(ctx, &board_path, move |c, document| {
         c.get_footprint_pads_in(document, &ipc_reference)
     })
     .await?;
+    let live = match live {
+        Ok(crate::tools::BoardBinding::Bound(value)) => Ok(value),
+        Ok(crate::tools::BoardBinding::Unserved {
+            absence,
+            remedy,
+            detail,
+        }) => {
+            return Ok(crate::tools::unserved_result(
+                absence, &remedy, detail, None,
+            ));
+        }
+        Err(failure) => Err(failure),
+    };
     match live {
         // KiCad has the part and reports pads for it.
         Ok(Some(pads)) if !pads.is_empty() => {
@@ -4168,7 +4201,7 @@ async fn handle_place_array(
     }
 
     let footprint_id = footprint.clone();
-    let placed = match with_board_ipc_classified(ctx, &board, move |c, document| {
+    let placed = match with_bound_board_ipc_classified(ctx, &board, move |c, document| {
         let existing = c
             .list_footprints()?
             .into_iter()
@@ -4231,7 +4264,16 @@ async fn handle_place_array(
     })
     .await?
     {
-        Ok(placed) => placed,
+        Ok(BoardBinding::Bound(placed)) => placed,
+        Ok(BoardBinding::Unserved {
+            absence,
+            remedy,
+            detail,
+        }) => {
+            return Ok(crate::tools::unserved_result(
+                absence, &remedy, detail, None,
+            ))
+        }
         Err(konnect_ipc::IpcFailure::Uncertain(message)) => {
             return Ok(crate::tools::ipc_uncertain_result(&message));
         }
@@ -4272,7 +4314,7 @@ async fn handle_align_components(
         Err(e) => return Ok(e),
     };
 
-    let aligned = match with_board_ipc_classified(ctx, &board, move |c, _| {
+    let aligned = match with_bound_board_ipc_classified(ctx, &board, move |c, _| {
         c.run_commit("Align footprints", |c| {
             references
                 .iter()
@@ -4293,7 +4335,16 @@ async fn handle_align_components(
     })
     .await?
     {
-        Ok(aligned) => aligned,
+        Ok(BoardBinding::Bound(aligned)) => aligned,
+        Ok(BoardBinding::Unserved {
+            absence,
+            remedy,
+            detail,
+        }) => {
+            return Ok(crate::tools::unserved_result(
+                absence, &remedy, detail, None,
+            ))
+        }
         Err(error) => return Ok(CallToolResult::error(format!("IPC align error: {error}"))),
     };
     Ok(CallToolResult::json(
@@ -9603,5 +9654,44 @@ mod closed_board_uncertain_tests {
             crate::mcp::error::extract_error_kind(&error.into_result()).as_deref(),
             Some("handler_error")
         );
+    }
+}
+
+#[cfg(test)]
+mod unserved_readback_tests {
+    use super::confirm_live_value;
+    use crate::tools::pcb_board::board_mock::ctx_talking_to;
+    use konnect_ipc::gen::kiapi;
+
+    /// A Value write was sent and the PCB Editor is gone on read-back: the
+    /// outcome is uncertain, and the text must not also advise a retry.
+    #[tokio::test]
+    async fn an_unserved_readback_does_not_advise_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("board.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb (version 20240108))").unwrap();
+        let kicad = crate::tools::no_pcb_editor_tests::spawn_project_manager(
+            kiapi::common::ApiStatusCode::AsUnhandled,
+        );
+        let ctx = ctx_talking_to(kicad.address().to_string());
+
+        let result = confirm_live_value(&ctx, &board, "R1", "10k").await.unwrap();
+
+        assert_eq!(
+            crate::mcp::error::extract_error_kind(&result).as_deref(),
+            Some("ipc_outcome_unknown")
+        );
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected text");
+        };
+        assert!(
+            text.contains("reports no PCB editor at this endpoint"),
+            "{text}"
+        );
+        assert!(
+            text.contains("no_pcb_editor_at_endpoint (AS_UNHANDLED)"),
+            "{text}"
+        );
+        assert!(!text.contains("and retry"), "{text}");
     }
 }

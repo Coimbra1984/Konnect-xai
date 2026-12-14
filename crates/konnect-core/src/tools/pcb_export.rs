@@ -7,7 +7,10 @@
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
-use crate::tools::{get_path, require_array, with_ipc, ToolContext, ToolDef};
+use crate::tools::{
+    get_path, require_array, with_bound_board_ipc_classified, with_ipc, BoardBinding, ToolContext,
+    ToolDef,
+};
 use anyhow::Context;
 use konnect_sexp::geometry::round6;
 use serde_json::json;
@@ -908,19 +911,32 @@ async fn handle_export_specctra_dsn(
             format!("Specctra export refused: {custom_rules_reason}"),
         ));
     }
-    let requested = board_path.clone();
-    let source_snapshot = match with_ipc(ctx.config.ipc_address.clone(), move |client| {
-        client.save_document_to_string_in(client.find_open_board(&requested)?)
-    })
-    .await?
-    {
-        Ok(source) => source,
-        Err(reason) => {
-            return Ok(CallToolResult::error(format!(
-                "Specctra export refused: {reason}"
-            )))
-        }
-    };
+    let source_snapshot =
+        match with_bound_board_ipc_classified(ctx, &board_path, move |client, document| {
+            client.save_document_to_string_in(document)
+        })
+        .await?
+        {
+            Ok(BoardBinding::Bound(source)) => source,
+            Ok(BoardBinding::Unserved {
+                absence,
+                remedy,
+                detail,
+            }) => {
+                return Ok(crate::tools::unserved_result(
+                    absence,
+                    &remedy,
+                    detail,
+                    Some("Specctra export needs the live board; nothing was exported."),
+                ))
+            }
+            Err(failure) => {
+                return Ok(CallToolResult::error(format!(
+                    "Specctra export refused: {}",
+                    failure.message()
+                )))
+            }
+        };
 
     // Try the native exporter before inspecting Rust-only profile restrictions.
     let mut bridge_diagnostics = Vec::new();

@@ -777,6 +777,48 @@ impl std::fmt::Display for ApiStatusError {
 
 impl std::error::Error for ApiStatusError {}
 
+/// The requested editor's own `GetOpenDocuments` was not handled.
+///
+/// Attached only where a selection or cross-probe request resolves its
+/// document, so a caller can tell "this editor is not open at the endpoint"
+/// from "this KiCad build does not support the selection command" by which
+/// request failed rather than by message text. `get_open_documents_for`
+/// itself stays untagged: `observe_editor_state` reports the same status as an
+/// `unavailable_reason`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcEditorDocumentsUnavailable {
+    pub editor: IpcEditorKind,
+    pub status: ApiStatusError,
+    /// The document the caller asked for, so the refusal can name what to
+    /// open.
+    pub requested: IpcEditorDocument,
+}
+
+impl std::fmt::Display for IpcEditorDocumentsUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "no {} editor answered GetOpenDocuments at this IPC endpoint ({})",
+            self.editor.as_str(),
+            self.status.code_name
+        )
+    }
+}
+
+impl std::error::Error for IpcEditorDocumentsUnavailable {
+    /// The status stays in the chain, so `ApiStatusError::from_error` still
+    /// finds it.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.status)
+    }
+}
+
+impl IpcEditorDocumentsUnavailable {
+    pub fn from_error(error: &anyhow::Error) -> Option<&Self> {
+        error.chain().find_map(|cause| cause.downcast_ref::<Self>())
+    }
+}
+
 /// A live document reply did not carry the identity required by its requested
 /// editor kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1745,7 +1787,23 @@ impl KiCadIpcClient {
         &self,
         requested: &IpcEditorDocument,
     ) -> Result<kiapi::common::types::DocumentSpecifier> {
-        let raw_documents = self.get_open_documents_for(requested.editor)?;
+        let raw_documents = self
+            .get_open_documents_for(requested.editor)
+            .map_err(|error| {
+                let unhandled = ApiStatusError::from_error(&error)
+                    .filter(|status| {
+                        status.code == kiapi::common::ApiStatusCode::AsUnhandled as i32
+                    })
+                    .cloned();
+                match unhandled {
+                    Some(status) => anyhow::Error::new(IpcEditorDocumentsUnavailable {
+                        editor: requested.editor,
+                        status,
+                        requested: requested.clone(),
+                    }),
+                    None => error,
+                }
+            })?;
         let mut documents = Vec::with_capacity(raw_documents.len());
         for raw in raw_documents {
             let observed =
@@ -2544,9 +2602,26 @@ impl KiCadIpcClient {
 
     /// Save the open board document.
     pub fn save_board(&self) -> Result<()> {
-        let doc = self.get_board_document()?;
+        let document = self.resolve_board_document()?;
+        self.save_document_in(&document)
+    }
+
+    /// The board document generic board commands target: the bound board
+    /// when one was bound, never the first board in KiCad's list.
+    ///
+    /// Public so a caller can tell a failed document lookup (which editor is
+    /// at the endpoint) from a failed command on the document it found.
+    pub fn resolve_board_document(&self) -> Result<kiapi::common::types::DocumentSpecifier> {
+        self.get_board_document()
+    }
+
+    /// Send `SaveDocument` for one already resolved document.
+    pub fn save_document_in(
+        &self,
+        document: &kiapi::common::types::DocumentSpecifier,
+    ) -> Result<()> {
         let cmd = kiapi::common::commands::SaveDocument {
-            document: Some(doc),
+            document: Some(document.clone()),
         };
         self.send_command(&cmd, "kiapi.common.commands.SaveDocument")?;
         Ok(())

@@ -136,13 +136,13 @@ async fn handle_set_placed_footprint_models(
 
     let live = match live {
         Ok(BoardBinding::Bound(value)) => value,
-        Ok(BoardBinding::Unserved { message, .. }) => {
-            return Ok(CallToolResult::error_kind(
-                ToolErrorKind::EditorUnavailable {
-                    editor: "pcb".to_string(),
-                    reason: message.clone(),
-                },
-                format!("KiCad must be running with the requested board open: {message}"),
+        Ok(BoardBinding::Unserved {
+            absence,
+            remedy,
+            detail,
+        }) => {
+            return Ok(crate::tools::unserved_result(
+                absence, &remedy, detail, None,
             ))
         }
         Err(konnect_ipc::IpcFailure::Target { error, .. }) => {

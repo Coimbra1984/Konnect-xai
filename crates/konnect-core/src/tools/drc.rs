@@ -1,6 +1,8 @@
 //! One ordering and source-evidence contract for both CLI DRC surfaces.
 
-use super::{cli, ipc_target_error_result, with_board_ipc_classified, ToolContext};
+use super::{
+    cli, ipc_target_error_result, with_bound_board_ipc_classified, BoardBinding, ToolContext,
+};
 use crate::mcp::{error::ToolErrorKind, protocol::CallToolResult};
 use konnect_ipc::IpcFailure;
 use serde_json::{json, Value};
@@ -67,7 +69,16 @@ fn uncertain(board: &Path, operation: &str, reason: impl std::fmt::Display) -> C
     )
 }
 
-fn target_failure(failure: IpcFailure) -> CallToolResult {
+/// Which live step failed, so a refusal says what did not happen.
+#[derive(Clone, Copy)]
+enum LiveStep {
+    /// `refill_zones`: refill only, no save, no DRC.
+    Refill,
+    /// `run_drc`: refill and save, then CLI DRC.
+    Drc,
+}
+
+fn target_failure(failure: IpcFailure, step: LiveStep) -> CallToolResult {
     match failure {
         IpcFailure::Target { error, .. } => ipc_target_error_result(&error),
         other => CallToolResult::error_kind(
@@ -75,9 +86,31 @@ fn target_failure(failure: IpcFailure) -> CallToolResult {
                 editor: "pcb".into(),
                 reason: other.to_string(),
             },
-            format!("Cannot synchronize the requested board: {other}. CLI DRC was not started; open that board with IPC enabled and retry."),
+            match step {
+                LiveStep::Refill => format!("Cannot refill the zones of the requested board: {other}. Zones were not refilled; open that board with IPC enabled and retry."),
+                LiveStep::Drc => format!("Cannot synchronize the requested board: {other}. CLI DRC was not started; open that board with IPC enabled and retry."),
+            },
         ),
     }
+}
+
+/// KiCad answered without a board: the shared typed refusal, which also says
+/// that nothing was done.
+fn unserved_failure(
+    absence: super::BoardEditorAbsence,
+    remedy: &str,
+    detail: String,
+    step: LiveStep,
+) -> CallToolResult {
+    super::unserved_result(
+        absence,
+        remedy,
+        detail,
+        Some(match step {
+            LiveStep::Refill => "Zones were not refilled.",
+            LiveStep::Drc => "The board was not synchronized and CLI DRC was not started.",
+        }),
+    )
 }
 
 /// Complete a requested live refill without saving or switching to another board.
@@ -86,7 +119,7 @@ pub(crate) async fn refill(
     board: &Path,
 ) -> anyhow::Result<Result<(), CallToolResult>> {
     let path = board.to_path_buf();
-    let result = with_board_ipc_classified(ctx, board, move |client, _| {
+    let result = with_bound_board_ipc_classified(ctx, board, move |client, _| {
         Ok(client
             .refill_zones()
             .and_then(|()| client.wait_for_board_ready(READY_TIMEOUT))
@@ -94,8 +127,13 @@ pub(crate) async fn refill(
     })
     .await?;
     Ok(match result {
-        Ok(result) => result,
-        Err(error) => Err(target_failure(error)),
+        Ok(BoardBinding::Bound(result)) => result,
+        Ok(BoardBinding::Unserved {
+            absence,
+            remedy,
+            detail,
+        }) => Err(unserved_failure(absence, &remedy, detail, LiveStep::Refill)),
+        Err(error) => Err(target_failure(error, LiveStep::Refill)),
     })
 }
 
@@ -152,7 +190,7 @@ pub(crate) async fn run(
     let mut saved_snapshot = None;
     if sync {
         let path = board.to_path_buf();
-        let synchronized = with_board_ipc_classified(ctx, board, move |client, _| {
+        let synchronized = with_bound_board_ipc_classified(ctx, board, move |client, _| {
             let operation = || -> anyhow::Result<String> {
                 if refill {
                     client.refill_zones()?;
@@ -175,9 +213,21 @@ pub(crate) async fn run(
         })
         .await?;
         match synchronized {
-            Ok(Ok(snapshot)) => saved_snapshot = Some(snapshot),
-            Ok(Err(error)) => return Ok(Err(error)),
-            Err(error) => return Ok(Err(target_failure(error))),
+            Ok(BoardBinding::Bound(Ok(snapshot))) => saved_snapshot = Some(snapshot),
+            Ok(BoardBinding::Bound(Err(error))) => return Ok(Err(error)),
+            Ok(BoardBinding::Unserved {
+                absence,
+                remedy,
+                detail,
+            }) => {
+                return Ok(Err(unserved_failure(
+                    absence,
+                    &remedy,
+                    detail,
+                    LiveStep::Drc,
+                )))
+            }
+            Err(error) => return Ok(Err(target_failure(error, LiveStep::Drc))),
         }
     }
     // CLI refill is analysis-only. In synchronized mode the persisted IPC fill
@@ -535,6 +585,34 @@ mod tests {
             }
             assert_eq!(std::fs::read_to_string(&board).unwrap(), OLD);
         }
+    }
+
+    /// A refill refused for want of a PCB Editor says that zones were not
+    /// refilled, not that a DRC was not started.
+    #[tokio::test]
+    async fn an_unserved_refill_says_the_zones_were_not_refilled() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("clock.kicad_pcb");
+        std::fs::write(&board, OLD).unwrap();
+        let kicad = crate::tools::no_pcb_editor_tests::spawn_project_manager(
+            konnect_ipc::gen::kiapi::common::ApiStatusCode::AsUnhandled,
+        );
+
+        let result = call(
+            "refill_zones",
+            &board,
+            kicad.address(),
+            Path::new(""),
+            json!({}),
+        )
+        .await;
+
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["error"]["kind"], "editor_unavailable", "{result}");
+        let message = result["message"].as_str().unwrap();
+        assert!(message.contains("Zones were not refilled."), "{message}");
+        assert!(!message.contains("CLI DRC"), "{message}");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), OLD);
     }
 
     #[test]

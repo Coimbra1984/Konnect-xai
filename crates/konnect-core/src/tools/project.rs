@@ -11,7 +11,9 @@
 
 use crate::mcp::{error::ToolErrorKind, protocol::CallToolResult};
 use crate::tool;
-use crate::tools::{get_path, invalid_arg, opt_str, require_str, ToolContext, ToolDef};
+use crate::tools::{
+    get_path, invalid_arg, opt_str, require_str, BoardEditorAbsence, ToolContext, ToolDef,
+};
 use konnect_sexp::{commit_file_transaction, FileTransition, SexpError};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -59,7 +61,8 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "save_project",
             "Save the currently open PCB board file via KiCAD IPC. \
-             Requires KiCAD to be running with IPC enabled.",
+             Requires KiCAD to be running with IPC enabled and the board open in its PCB \
+             Editor; with only the project manager running it returns editor_unavailable.",
             json!({
                 "type": "object",
                 "properties": {},
@@ -311,58 +314,45 @@ async fn handle_open_project(
         Ok(requested) => requested,
         Err(error) => return Ok(error),
     };
-    let ipc = konnect_ipc::KiCadIpcClient::new(&ctx.config.ipc_address);
-    let ping = ipc.ping_outcome();
+    let address = ctx.config.ipc_address.clone();
+    let requested_board_for_remedy = requested.as_ref().map(|(_, board)| board.clone());
+    let probe_board = requested_board_for_remedy.clone();
+    let probe = crate::tools::blocking_work::spawn_read_only_blocking(move || {
+        probe_open_project(&address, probe_board.as_deref())
+    })
+    .await?;
+    let ping = probe.ping;
     let connected = ping.is_responsive();
-    let (open_boards, open_boards_error) = if connected {
-        match ipc.get_open_board_paths() {
-            Ok(paths) => (
-                paths
-                    .into_iter()
-                    .map(|path| konnect_sexp::paths::display_path(&path).into_owned())
-                    .collect::<Vec<_>>(),
-                None,
-            ),
-            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
-        }
-    } else {
-        (Vec::new(), None)
-    };
+    let open_boards = probe.open_boards;
+    let open_boards_error = probe.open_boards_error;
+
     let (requested_path, requested_board, requested_open, requested_check_error) = match requested {
-        Some((project_or_board, board)) if connected => match ipc.find_open_board(&board) {
-            Ok(_) => {
-                ctx.board_session.observe_live(&board);
-                (
-                    Some(project_or_board),
-                    Some(konnect_sexp::paths::display_path(&board).into_owned()),
-                    Some(true),
-                    None,
-                )
-            }
-            Err(error) => (
-                Some(project_or_board),
-                Some(konnect_sexp::paths::display_path(&board).into_owned()),
-                Some(false),
-                Some(format!("{error:#}")),
-            ),
-        },
-        Some((project_or_board, board)) => (
-            Some(project_or_board),
-            Some(konnect_sexp::paths::display_path(&board).into_owned()),
-            None,
-            None,
-        ),
+        Some((project_or_board, board)) => {
+            let display = Some(konnect_sexp::paths::display_path(&board).into_owned());
+            let (open, error) = match probe.requested_check {
+                RequestedCheck::Open => {
+                    ctx.board_session.observe_live(&board);
+                    (Some(true), None)
+                }
+                RequestedCheck::NotOpen(error) => (Some(false), Some(error)),
+                RequestedCheck::Unanswered(detail) => (None, Some(detail)),
+                RequestedCheck::NotChecked => (None, None),
+            };
+            (Some(project_or_board), display, open, error)
+        }
         None => (None, None, None, None),
     };
 
     let message = if !connected {
-        unanswered_message(&ping)
+        unanswered_message(&ping).to_string()
     } else if requested_open == Some(true) {
-        "The requested board is open in KiCad."
+        "The requested board is open in KiCad.".to_string()
+    } else if let Some(absence) = probe.absence {
+        board_editor_absent_headline(absence, requested_board_for_remedy.as_deref())
     } else if requested_open == Some(false) {
-        "KiCad IPC is available, but the requested board is not open."
+        "KiCad IPC is available, but the requested board is not open.".to_string()
     } else {
-        "KiCad IPC is available; open PCB documents are listed in open_boards."
+        "KiCad IPC is available; open PCB documents are listed in open_boards.".to_string()
     };
 
     Ok(CallToolResult::json(&json!({
@@ -379,6 +369,115 @@ async fn handle_open_project(
         "requested_check_error": requested_check_error,
         "message": message
     })))
+}
+
+/// What `open_project` learned from KiCad, gathered off the async thread.
+struct OpenProjectProbe {
+    ping: konnect_ipc::PingOutcome,
+    open_boards: Vec<String>,
+    open_boards_error: Option<String>,
+    /// Set when KiCad's answer says no PCB editor can be named at this
+    /// endpoint; it decides the headline.
+    absence: Option<BoardEditorAbsence>,
+    requested_check: RequestedCheck,
+}
+
+/// The outcome of checking the requested board against KiCad.
+enum RequestedCheck {
+    /// No board was requested, or KiCad did not answer Ping.
+    NotChecked,
+    Open,
+    /// KiCad answered and the board is not among its open documents.
+    NotOpen(String),
+    /// KiCad cannot name its open boards, so "open" is not established
+    /// either way. Carries the same detail as `open_boards_error`.
+    Unanswered(String),
+}
+
+/// One classified open-document lookup. A list KiCad cannot give (no PCB
+/// Editor, or the command unimplemented) also settles the requested check:
+/// asking again would only repeat the same refusal, and the fields could then
+/// disagree with the headline.
+fn probe_open_project(address: &str, board: Option<&Path>) -> OpenProjectProbe {
+    let ipc = konnect_ipc::KiCadIpcClient::new(address);
+    let ping = ipc.ping_outcome();
+    if !ping.is_responsive() {
+        return OpenProjectProbe {
+            ping,
+            open_boards: Vec::new(),
+            open_boards_error: None,
+            absence: None,
+            requested_check: RequestedCheck::NotChecked,
+        };
+    }
+    let (open_boards, open_boards_error, mut absence) = match ipc.get_open_board_paths() {
+        Ok(paths) => (
+            paths
+                .into_iter()
+                .map(|path| konnect_sexp::paths::display_path(&path).into_owned())
+                .collect::<Vec<_>>(),
+            None,
+            None,
+        ),
+        Err(error) => match BoardEditorAbsence::classify(&error) {
+            Some((absence, detail)) => (Vec::new(), Some(detail), Some(absence)),
+            None => (Vec::new(), Some(format!("{error:#}")), None),
+        },
+    };
+    let requested_check = match (board, absence, &open_boards_error) {
+        (None, _, _) => RequestedCheck::NotChecked,
+        (Some(_), Some(_), Some(detail)) => RequestedCheck::Unanswered(detail.clone()),
+        (Some(board), _, _) => match ipc.find_open_board(board) {
+            Ok(_) => RequestedCheck::Open,
+            Err(error) => match BoardEditorAbsence::classify(&error) {
+                Some((found, detail)) => {
+                    absence = absence.or(Some(found));
+                    RequestedCheck::Unanswered(detail)
+                }
+                None => RequestedCheck::NotOpen(format!("{error:#}")),
+            },
+        },
+    };
+    OpenProjectProbe {
+        ping,
+        open_boards,
+        open_boards_error,
+        absence,
+        requested_check,
+    }
+}
+
+/// The headline when KiCad cannot name its open boards; it follows the
+/// absence, so an unimplemented command never claims that no editor is open.
+fn board_editor_absent_headline(absence: BoardEditorAbsence, board: Option<&Path>) -> String {
+    match absence {
+        BoardEditorAbsence::NoPcbEditor => no_pcb_editor_headline(board),
+        BoardEditorAbsence::OpenDocumentsUnimplemented => match board {
+            Some(board) => absence.remedy(board),
+            None => absence.remedy_for_the_board(),
+        },
+    }
+}
+
+/// The headline for an `open_project` call that found only the project
+/// manager, with the remedy for the requested board when there is one.
+fn no_pcb_editor_headline(board: Option<&Path>) -> String {
+    const HEADLINE: &str = "KiCad is running, but no PCB Editor is reachable at this endpoint.";
+    match board {
+        // The lock-free remedy already opens with the same statement.
+        Some(board) => {
+            let remedy = BoardEditorAbsence::NoPcbEditor.remedy(board);
+            if remedy.starts_with(crate::tools::NO_PCB_EDITOR_HEADLINE) {
+                remedy
+            } else {
+                format!("{HEADLINE} {remedy}")
+            }
+        }
+        None => format!(
+            "{HEADLINE} Open the board in KiCad's PCB Editor, then call open_project with its \
+             path. Konnect cannot open it: KiCad's IPC API has no command for that."
+        ),
+    }
 }
 
 /// The headline for an `open_project` call KiCad did not answer.
@@ -418,9 +517,31 @@ async fn handle_save_project(
     _args: &serde_json::Value,
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
-    let ipc = konnect_ipc::KiCadIpcClient::new(&ctx.config.ipc_address);
-    ipc.save_board()?;
-    Ok(CallToolResult::text("Board saved successfully."))
+    let address = ctx.config.ipc_address.clone();
+    // A mutation: tracked, so shutdown waits for a save already sent.
+    // The outer error is the document lookup, the inner one the save itself;
+    // only the lookup says which editor is at the endpoint.
+    let outcome = crate::tools::blocking_work::spawn_tracked_blocking(move || {
+        let ipc = konnect_ipc::KiCadIpcClient::new(&address);
+        let document = ipc.resolve_board_document()?;
+        Ok::<_, anyhow::Error>(ipc.save_document_in(&document))
+    })
+    .await?;
+    match outcome {
+        Ok(Ok(())) => Ok(CallToolResult::text("Board saved successfully.")),
+        // KiCad found the board and refused to save it: a save failure with
+        // KiCad's own text, whatever its status code.
+        Ok(Err(save_failure)) => Err(save_failure),
+        Err(lookup_failure) => match BoardEditorAbsence::classify(&lookup_failure) {
+            Some((absence, detail)) => Ok(crate::tools::unserved_result(
+                absence,
+                &absence.remedy_for_the_board(),
+                detail,
+                None,
+            )),
+            None => Err(lookup_failure),
+        },
+    }
 }
 
 async fn handle_get_project_info(

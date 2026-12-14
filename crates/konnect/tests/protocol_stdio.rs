@@ -1475,9 +1475,15 @@ mod child_stdio {
     }
 
     impl Session {
-        async fn start(dir: &Path, setting: &str, executable: &Path) -> Self {
+        /// `extra` is one more line of `konnect.toml`, such as an `ipc_address`.
+        async fn start(dir: &Path, setting: &str, executable: &Path, extra: Option<&str>) -> Self {
             let config = dir.join("konnect.toml");
-            std::fs::write(&config, format!("{setting} = {:?}\n", executable)).unwrap();
+            let mut contents = format!("{setting} = {:?}\n", executable);
+            if let Some(extra) = extra {
+                contents.push_str(extra);
+                contents.push('\n');
+            }
+            std::fs::write(&config, contents).unwrap();
             let mut child = Command::new(env!("CARGO_BIN_EXE_konnect"))
                 .current_dir(dir)
                 .args(["--config", "konnect.toml"])
@@ -1613,7 +1619,7 @@ mod child_stdio {
         )
         .unwrap();
         let output = dir.path().join("demo.pdf");
-        let mut session = Session::start(dir.path(), "kicad_cli", &cli).await;
+        let mut session = Session::start(dir.path(), "kicad_cli", &cli, None).await;
         session
             .tool("load_toolset", json!({"name":"sch_export"}))
             .await;
@@ -1644,7 +1650,7 @@ mod child_stdio {
              if read -r ignored; then exit 3; fi\n\
              printf '10.0.8\\n'\n",
         );
-        let mut session = Session::start(dir.path(), "kicad_cli", &cli).await;
+        let mut session = Session::start(dir.path(), "kicad_cli", &cli, None).await;
         let body = session.tool("get_installation_info", json!({})).await;
         assert_eq!(body["kicad"]["probe_status"], "ok", "{body}");
         assert_eq!(body["kicad"]["version"], "10.0.8");
@@ -1652,8 +1658,37 @@ mod child_stdio {
         session.close().await;
     }
 
+    /// Whether a KiCad GUI process runs on this machine, by the same names
+    /// `launch_kicad_ui` looks for (`kicad`, `pcbnew`, `eeschema`).
+    fn a_kicad_gui_is_running() -> bool {
+        std::process::Command::new("ps")
+            .args(["-A", "-o", "comm="])
+            .output()
+            .map(|output| {
+                String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                    let name = line.trim();
+                    let name = name.rsplit('/').next().unwrap_or(name);
+                    matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "kicad" | "pcbnew" | "eeschema"
+                    )
+                })
+            })
+            .unwrap_or(false)
+    }
+
     #[tokio::test]
     async fn gui_child_leaves_mcp_stdout_and_eof_independent_of_its_lifetime() {
+        // launch_kicad_ui deliberately spawns nothing while a KiCad process
+        // runs, and this test drives the real binary, so a developer's own
+        // KiCad would make it fail. Skip rather than add a test-only seam.
+        if a_kicad_gui_is_running() {
+            eprintln!(
+                "skipped: a KiCad process is running on this machine, so launch_kicad_ui \
+                 correctly refuses to start the fake GUI this test needs"
+            );
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let gui = executable(
             dir.path(),
@@ -1678,7 +1713,12 @@ mod child_stdio {
         }
         let release_path = dir.path().join("gui-release");
         let release = ReleaseGui(&release_path);
-        let mut session = Session::start(dir.path(), "kicad_binary", &gui).await;
+        // launch_kicad_ui spawns nothing while KiCad is running, so this test
+        // needs an endpoint that cannot answer Ping; a running KiCad process
+        // skips it above. CI E2E lanes install KiCad but never start its GUI.
+        let endpoint = format!("ipc://{}", dir.path().join("absent.sock").display());
+        let absent = format!("ipc_address = {endpoint:?}");
+        let mut session = Session::start(dir.path(), "kicad_binary", &gui, Some(&absent)).await;
         session
             .tool("load_toolset", json!({"name":"verification"}))
             .await;

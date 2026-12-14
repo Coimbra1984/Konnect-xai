@@ -6,7 +6,7 @@
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
 use crate::tools::{
-    get_path, invalid_arg, opt_str, require_f64, require_str, with_board_ipc_classified,
+    get_path, invalid_arg, opt_str, require_f64, require_str, with_bound_board_ipc_classified,
     ToolContext, ToolDef,
 };
 use konnect_sexp::geometry::round6;
@@ -139,7 +139,7 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "launch_kicad_ui",
-            "Launch the KiCad project manager, optionally with a project, and observe IPC readiness. When given a board, wait for that exact PCB.",
+            "Launch the KiCad project manager, optionally with a project, and observe IPC readiness. When given a board, wait for that exact PCB. Never starts a second instance: if a KiCad process is running or the IPC endpoint answers Ping, nothing is spawned and the result reports launched: false, already_running: true and a note on what to open by hand (a second KiCad would reopen the project without a prompt). On Windows the process check also sees other users' KiCad, which then suppresses the launch as well.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1018,6 +1018,7 @@ async fn launch_exit_result(exit: GuiExit, requested_board: Option<&Path>) -> Ca
     };
     CallToolResult::json(&json!({
         "launched": false,
+        "already_running": false,
         "ipc_ready": null,
         "requested_board": requested_board.map(konnect_sexp::paths::display_path),
         "requested_open": null,
@@ -1068,6 +1069,57 @@ fn observe_launch(address: &str, board: Option<&Path>) -> LaunchObservation {
 }
 
 async fn handle_launch_kicad_ui(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
+    launch_with(args, ctx, is_kicad_running).await
+}
+
+/// The note for a launch that found KiCad already running and spawned nothing.
+fn already_running_note(
+    project: Option<&str>,
+    board: Option<&Path>,
+    requested_open: Option<bool>,
+) -> String {
+    let mut note = "KiCad (the project manager or a standalone editor) is already running; \
+                    Konnect did not start a second instance, which would open the project again \
+                    without a prompt."
+        .to_string();
+    if requested_open == Some(true) {
+        note.push_str(" The requested PCB is open in it.");
+        return note;
+    }
+    let Some(project) = project.map(Path::new) else {
+        note.push_str(
+            " Open the project in the running KiCad and its board in the PCB Editor, then call \
+             open_project with the board path to verify.",
+        );
+        return note;
+    };
+    let board = board
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| project.with_extension("kicad_pcb"));
+    note.push_str(&format!(
+        " Open '{}' in the running KiCad (and '{}' in its PCB Editor), then call open_project \
+         with the board path to verify.",
+        konnect_sexp::paths::display_path(project),
+        konnect_sexp::paths::display_path(&board)
+    ));
+    if let crate::tools::live_board::EditorLock::Present(lock) =
+        crate::tools::live_board::editor_lock(project)
+    {
+        note.push_str(&format!(
+            " The project lock '{}' is present, so a KiCad already holds this project.",
+            konnect_sexp::paths::display_path(&lock)
+        ));
+    }
+    note
+}
+
+/// `launch_kicad_ui` with the process check as a seam. `running` replaces
+/// only the process list; the Ping always goes to the configured endpoint.
+async fn launch_with(
+    args: &Value,
+    ctx: &ToolContext,
+    running: impl FnOnce() -> bool + Send + 'static,
+) -> anyhow::Result<CallToolResult> {
     use std::time::Duration;
     use tokio::time::{sleep, timeout_at, Instant};
 
@@ -1093,7 +1145,38 @@ async fn handle_launch_kicad_ui(args: &Value, ctx: &ToolContext) -> anyhow::Resu
     // The project manager cannot reliably open a board supplied on its command
     // line. In board-only mode use the configured endpoint for observation.
     let project = args["project"].as_str();
-    let mut child = if board.is_some() && project.is_none() {
+    let spawn_mode = !(board.is_some() && project.is_none());
+    let mut timed_out = false;
+    // Set when the running/Ping check itself outlived the deadline: then
+    // "running" is an assumption, not an observation, and the note says so.
+    let mut check_timed_out = false;
+    // A second KiCad opens the last project again without a prompt, even
+    // while another holds it, and its own endpoint is unreachable anyway. So
+    // a KiCad process, or an endpoint that answers Ping, suppresses the spawn.
+    // A check that outlives the deadline is read as running: the safe way.
+    let already_running = spawn_mode && {
+        let address = ctx.config.ipc_address.clone();
+        let check = async move {
+            if crate::tools::blocking_work::spawn_read_only_blocking(running).await? {
+                return Ok::<bool, tokio::task::JoinError>(true);
+            }
+            crate::tools::blocking_work::spawn_read_only_blocking(move || {
+                konnect_ipc::client::KiCadIpcClient::new(&address)
+                    .ping_outcome()
+                    .is_responsive()
+            })
+            .await
+        };
+        match timeout_at(deadline, check).await {
+            Ok(result) => result?,
+            Err(_) => {
+                timed_out = true;
+                check_timed_out = true;
+                true
+            }
+        }
+    };
+    let mut child = if !spawn_mode || already_running {
         None
     } else {
         let binary = find_kicad_binary(&ctx.config.kicad_binary, &ctx.config.kicad_cli);
@@ -1130,8 +1213,7 @@ async fn handle_launch_kicad_ui(args: &Value, ctx: &ToolContext) -> anyhow::Resu
     }
 
     let mut observed = LaunchObservation::default();
-    let mut timed_out = false;
-    if wait_ready {
+    if wait_ready && !timed_out {
         let observation = async {
             loop {
                 let address = ctx.config.ipc_address.clone();
@@ -1163,14 +1245,32 @@ async fn handle_launch_kicad_ui(args: &Value, ctx: &ToolContext) -> anyhow::Resu
             ctx.board_session.observe_live(board);
         }
     }
-    let note = match (board.is_some(), child.is_some(), observed.requested_open, timed_out) {
-        (true, _, Some(true), _) => Some("The requested PCB is open in KiCad."),
-        (true, _, _, _) => Some("Open the requested PCB in KiCad's PCB Editor, then call open_project with the same path to verify it. The project manager cannot open a PCB by path."),
-        (false, true, _, true) => Some("KiCad launched but IPC did not respond within the timeout."),
-        _ => None,
+    // `already_running` is keyed first, so its note wins over a timeout.
+    let note = if check_timed_out {
+        Some(
+            "The check for a running KiCad (process list, then Ping) did not finish within the \
+             timeout, so Konnect started nothing; KiCad may or may not be running. Retry with a \
+             longer timeout_seconds, or call open_project to see what KiCad has open."
+                .to_string(),
+        )
+    } else if already_running {
+        Some(already_running_note(
+            project,
+            board.as_deref(),
+            observed.requested_open,
+        ))
+    } else {
+        match (board.is_some(), child.is_some(), observed.requested_open, timed_out) {
+            (true, _, Some(true), _) => Some("The requested PCB is open in KiCad."),
+            (true, _, _, _) => Some("Open the requested PCB in KiCad's PCB Editor, then call open_project with the same path to verify it. The project manager cannot open a PCB by path."),
+            (false, true, _, true) => Some("KiCad launched but IPC did not respond within the timeout."),
+            _ => None,
+        }
+        .map(str::to_string)
     };
     Ok(CallToolResult::json(&json!({
         "launched": child.is_some(),
+        "already_running": already_running,
         "ipc_ready": wait_ready.then_some(observed.ipc_ready),
         "requested_board": board.as_deref().map(konnect_sexp::paths::display_path),
         "requested_open": observed.requested_open,
@@ -1553,10 +1653,23 @@ async fn handle_check_clearance(
     // Prefer the exact unsaved board KiCad owns. Falling back only when the
     // requested board is not open gives both modes the same live/file
     // semantics and prevents a plausible answer from stale placement data.
-    let live = with_board_ipc_classified(ctx, &board, move |client, document| {
+    let live = with_bound_board_ipc_classified(ctx, &board, move |client, document| {
         client.save_document_to_string_in(document)
     })
     .await?;
+    let live = match live {
+        Ok(crate::tools::BoardBinding::Bound(value)) => Ok(value),
+        Ok(crate::tools::BoardBinding::Unserved {
+            absence,
+            remedy,
+            detail,
+        }) => {
+            return Ok(crate::tools::unserved_result(
+                absence, &remedy, detail, None,
+            ));
+        }
+        Err(failure) => Err(failure),
+    };
     let (content, source) = match live {
         Ok(content) => (content, "ipc"),
         Err(konnect_ipc::IpcFailure::Unreachable(_)) => {
@@ -1859,9 +1972,10 @@ mod tests {
         ctx.config.ipc_address = format!("ipc://{}", dir.path().join("absent").display());
 
         for wait_ready in [true, false] {
-            let result = handle_launch_kicad_ui(
+            let result = launch_with(
                 &json!({"timeout_seconds": 1, "wait_ready": wait_ready}),
                 &ctx,
+                || false,
             )
             .await
             .unwrap();
@@ -1875,6 +1989,216 @@ mod tests {
                 response["stderr_tail"], "synthetic launch error",
                 "{response}"
             );
+        }
+    }
+
+    /// A stand-in for KiCad's launcher that leaves a marker beside itself when
+    /// it runs, so a test can tell whether `launch_kicad_ui` spawned it.
+    fn marking_gui(dir: &Path) -> (PathBuf, PathBuf) {
+        let marker = dir.join("spawned");
+        #[cfg(unix)]
+        let gui = {
+            use std::os::unix::fs::PermissionsExt;
+            let gui = dir.join("marking-kicad");
+            std::fs::write(&gui, format!("#!/bin/sh\ntouch {:?}\n", marker)).unwrap();
+            std::fs::set_permissions(&gui, std::fs::Permissions::from_mode(0o755)).unwrap();
+            gui
+        };
+        #[cfg(windows)]
+        let gui = {
+            let gui = dir.join("marking-kicad.cmd");
+            std::fs::write(
+                &gui,
+                format!("@echo off\r\ntype nul > \"{}\"\r\n", marker.display()),
+            )
+            .unwrap();
+            gui
+        };
+        (gui, marker)
+    }
+
+    fn launch_ctx(gui: &Path, ipc_address: String) -> ToolContext {
+        let mut ctx = test_ctx();
+        ctx.config.kicad_binary = gui.display().to_string();
+        ctx.config.ipc_address = ipc_address;
+        ctx
+    }
+
+    fn absent_endpoint(dir: &Path) -> String {
+        format!("ipc://{}", dir.join("absent.sock").display())
+    }
+
+    fn launch_report(result: &CallToolResult) -> Value {
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected launch status");
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// Whether the fake launcher ran. A spawn is asynchronous, so give one
+    /// that did happen the time to show itself.
+    async fn spawned(marker: &Path) -> bool {
+        for _ in 0..20 {
+            if marker.exists() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    /// Test 13: a running KiCad, by process or by an answering endpoint, is
+    /// never joined by a second one that would reopen the project unprompted.
+    #[tokio::test]
+    async fn a_running_kicad_is_not_launched_again() {
+        // A KiCad process is running; nothing answers at the endpoint.
+        let dir = tempfile::tempdir().unwrap();
+        let (gui, marker) = marking_gui(dir.path());
+        let project = dir.path().join("demo.kicad_pro");
+        std::fs::write(&project, "{}").unwrap();
+        let ctx = launch_ctx(&gui, absent_endpoint(dir.path()));
+
+        let result = launch_with(
+            &json!({"project": project, "timeout_seconds": 1}),
+            &ctx,
+            || true,
+        )
+        .await
+        .unwrap();
+
+        assert!(!result.is_error);
+        let report = launch_report(&result);
+        assert_eq!(report["launched"], false, "{report}");
+        assert_eq!(report["already_running"], true, "{report}");
+        assert_eq!(report["timed_out"], true, "{report}");
+        let note = report["note"].as_str().unwrap_or_default();
+        assert!(note.contains("did not start a second instance"), "{note}");
+        assert!(
+            note.contains(konnect_sexp::paths::display_path(&project).as_ref()),
+            "{note}"
+        );
+        assert!(!spawned(&marker).await, "a second KiCad was started");
+
+        // No process is visible, but KiCad answers Ping at the endpoint.
+        let dir = tempfile::tempdir().unwrap();
+        let (gui, marker) = marking_gui(dir.path());
+        let project = dir.path().join("demo.kicad_pro");
+        std::fs::write(&project, "{}").unwrap();
+        let lock = konnect_sexp::writer::kicad_editor_lock_path(&project).unwrap();
+        std::fs::write(&lock, "someone").unwrap();
+        let kicad = crate::tools::no_pcb_editor_tests::spawn_project_manager(
+            konnect_ipc::gen::kiapi::common::ApiStatusCode::AsUnhandled,
+        );
+        let ctx = launch_ctx(&gui, kicad.address().to_owned());
+
+        let result = launch_with(
+            &json!({"project": project, "timeout_seconds": 1}),
+            &ctx,
+            || false,
+        )
+        .await
+        .unwrap();
+
+        let report = launch_report(&result);
+        assert_eq!(report["launched"], false, "{report}");
+        assert_eq!(report["already_running"], true, "{report}");
+        assert_eq!(report["ipc_ready"], true, "{report}");
+        assert_eq!(report["timed_out"], false, "{report}");
+        let note = report["note"].as_str().unwrap_or_default();
+        assert!(
+            note.contains(konnect_sexp::paths::display_path(&lock).as_ref()),
+            "the project lock is named: {note}"
+        );
+        assert!(!spawned(&marker).await, "a second KiCad was started");
+    }
+
+    /// Test 14: nothing running, nothing answering — it launches as before.
+    #[tokio::test]
+    async fn an_idle_machine_still_launches_kicad() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gui, marker) = marking_gui(dir.path());
+        let project = dir.path().join("demo.kicad_pro");
+        std::fs::write(&project, "{}").unwrap();
+        let ctx = launch_ctx(&gui, absent_endpoint(dir.path()));
+
+        let result = launch_with(
+            &json!({"project": project, "wait_ready": false, "timeout_seconds": 1}),
+            &ctx,
+            || false,
+        )
+        .await
+        .unwrap();
+
+        let report = launch_report(&result);
+        assert_eq!(report["already_running"], false, "{report}");
+        assert!(spawned(&marker).await, "KiCad was not launched: {report}");
+    }
+
+    /// F6: a process check that runs out the launch deadline is read as
+    /// running — the safe direction — and costs no more than the budget.
+    #[tokio::test]
+    async fn a_process_check_past_the_deadline_launches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gui, marker) = marking_gui(dir.path());
+        let project = dir.path().join("demo.kicad_pro");
+        std::fs::write(&project, "{}").unwrap();
+        let ctx = launch_ctx(&gui, absent_endpoint(dir.path()));
+
+        let started = std::time::Instant::now();
+        let result = launch_with(
+            &json!({"project": project, "timeout_seconds": 1}),
+            &ctx,
+            || {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                false
+            },
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(1700),
+            "the check outlived the budget: {elapsed:?}"
+        );
+        let report = launch_report(&result);
+        assert_eq!(report["launched"], false, "{report}");
+        assert_eq!(report["already_running"], true, "{report}");
+        assert_eq!(report["timed_out"], true, "{report}");
+        assert_eq!(
+            report["ipc_ready"], false,
+            "wait_ready was skipped: {report}"
+        );
+        // "Running" was assumed, not observed: the note must not claim it.
+        let note = report["note"].as_str().unwrap();
+        assert!(note.contains("did not finish within the timeout"), "{note}");
+        assert!(note.contains("may or may not be running"), "{note}");
+        assert!(!note.contains("is already running"), "{note}");
+        assert!(!spawned(&marker).await, "a second KiCad was started");
+    }
+
+    /// Test 15: board-only mode never spawns, whatever "running" says.
+    #[tokio::test]
+    async fn board_only_mode_never_launches() {
+        for running in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (gui, marker) = marking_gui(dir.path());
+            let board = dir.path().join("demo.kicad_pcb");
+            std::fs::write(&board, "").unwrap();
+            let ctx = launch_ctx(&gui, absent_endpoint(dir.path()));
+
+            let result = launch_with(
+                &json!({"board": board, "wait_ready": false, "timeout_seconds": 1}),
+                &ctx,
+                move || running,
+            )
+            .await
+            .unwrap();
+
+            let report = launch_report(&result);
+            assert_eq!(report["launched"], false, "{report}");
+            assert_eq!(report["already_running"], false, "{report}");
+            assert!(!spawned(&marker).await, "board-only mode spawned");
         }
     }
 

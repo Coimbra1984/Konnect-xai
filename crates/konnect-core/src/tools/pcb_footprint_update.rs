@@ -369,7 +369,7 @@ pub(crate) async fn handle_update_footprints_from_library(
         BoardWrite::Refused(result) => {
             if matches!(
                 crate::mcp::error::extract_error_kind(&result).as_deref(),
-                Some("ipc_outcome_unknown" | "ipc_batch_recovered")
+                Some("ipc_outcome_unknown" | "ipc_batch_recovered" | "editor_unavailable")
             ) {
                 return Ok(result);
             }

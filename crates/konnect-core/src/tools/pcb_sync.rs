@@ -597,7 +597,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             // the sync was a preflight conflict with no applied changes.
             if matches!(
                 crate::mcp::error::extract_error_kind(&result).as_deref(),
-                Some("ipc_outcome_unknown" | "ipc_batch_recovered")
+                Some("ipc_outcome_unknown" | "ipc_batch_recovered" | "editor_unavailable")
             ) {
                 return Ok(result);
             }
@@ -7261,6 +7261,41 @@ mod tests {
             _ => panic!("sync response was not JSON text"),
         };
         assert_eq!(body["staging"], serde_json::Value::Null);
+    }
+
+    /// F1: with only the project manager at the endpoint, the sync reports
+    /// `editor_unavailable`, not a preflight conflict.
+    #[tokio::test]
+    async fn a_missing_pcb_editor_is_editor_unavailable_not_a_preflight_conflict() {
+        let mut served = ServedSync::new().await;
+        // The PCB Editor closes and the project manager keeps the endpoint.
+        let endpoint = served._kicad.address().to_string();
+        served._kicad = crate::test_support::MockIpcServer::spawn("placeholder", |_| {
+            konnect_ipc::gen::kiapi::common::ApiResponse::default()
+        });
+        served._kicad = crate::test_support::MockIpcServer::spawn_at(
+            endpoint,
+            crate::tools::no_pcb_editor_tests::project_manager_response(
+                konnect_ipc::gen::kiapi::common::ApiStatusCode::AsUnhandled,
+            ),
+        );
+
+        let (is_error, body) = served
+            .dry_run_result(&exported_netlist(&[("C1", STOCK_0603, &["1", "2"])]))
+            .await;
+
+        assert!(is_error, "{body:#}");
+        assert_eq!(body["error"]["kind"], "editor_unavailable", "{body:#}");
+        assert_eq!(
+            body["error"]["reason"],
+            "no_pcb_editor_at_endpoint (AS_UNHANDLED)"
+        );
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("PCB Editor"), "{message}");
+        assert!(
+            message.contains(&konnect_sexp::paths::display_path(&served.board).into_owned()),
+            "{message}"
+        );
     }
 
     /// #657 through the served boundary. The run that found it needed two
