@@ -239,9 +239,14 @@ async fn overlapping_requests_are_refused() {
         json!({"reference": "R1", "rename_fields": {"MPN": "X"}, "remove_fields": ["X"]}),
         json!({"reference": "R1", "rename_fields": {"MPN": "LCSC", "LCSC": "MPN"}}),
         json!({"reference": "R1", "rename_fields": {"MPN": "X", "X": "Y"}}),
+        json!({"reference": "R1", "rename_fields": {"MPN": "Part", "LCSC": "part"}}),
+        json!({"reference": "R1", "rename_fields": {"MPN": "lcsc", "LCSC": "X"}}),
         json!({"reference": "R1", "remove_fields": ["MPN"], "fields": {"MPN": "v"}}),
         json!({"reference": "R1", "rename_fields": {"MPN": "X"}, "fields": {"X": "v"}}),
         json!({"reference": "R1", "rename_fields": {"MPN": "X"}, "fields": {"MPN": "v"}}),
+        json!({"reference": "R1", "rename_fields": {"MPN": "Part"}, "fields": {"part": "v"}}),
+        json!({"reference": "R1", "remove_fields": ["MPN"],
+               "field_placements": {"mpn": {"hide": false}}}),
         json!({"reference": "R1", "remove_fields": ["MPN"],
                "field_placements": {"MPN": {"hide": false}}}),
         json!({"reference": "R1", "rename_fields": {"MPN": "X"},
@@ -426,30 +431,6 @@ async fn batch_refuses_power_symbol_value_change() {
         .await;
         assert!(result.is_error, "accepted {item}: {result:?}");
         assert_eq!(read(&path), POWER_SHEET, "{item}");
-    }
-}
-
-// A9: batch items asking for structural edits are refused, not ignored.
-#[tokio::test]
-async fn batch_refuses_remove_and_rename_keys() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = sheet(&dir, SHEET);
-    for key in ["remove_fields", "rename_fields"] {
-        let value = if key == "remove_fields" {
-            json!(["MPN"])
-        } else {
-            json!({"MPN": "X"})
-        };
-        let result = call(
-            "batch_edit_schematic_components",
-            &path,
-            json!({"edits": [{"reference": "R1", "value": "1k", key: value}]}),
-        )
-        .await;
-        assert!(result.is_error, "{result:?}");
-        let error = body(&result)["error"].clone();
-        assert_eq!(error["kind"], "invalid_argument", "{error}");
-        assert_eq!(read(&path), SHEET);
     }
 }
 

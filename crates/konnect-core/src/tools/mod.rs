@@ -47,6 +47,8 @@ pub mod sch_analysis;
 pub(crate) mod sch_annotate;
 pub mod sch_batch;
 #[cfg(test)]
+mod sch_batch_field_edit_tests;
+#[cfg(test)]
 mod sch_batch_outcome_tests;
 pub mod sch_bus;
 pub mod sch_components;
