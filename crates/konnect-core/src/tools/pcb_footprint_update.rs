@@ -2,6 +2,7 @@ use crate::mcp::protocol::{CallToolResult, ToolContent};
 use crate::tool;
 use crate::tools::{
     pcb_board::{attempt_ipc_write, BoardWrite},
+    pcb_footprint_texts::{self, TextReport, UnevaluatedTexts, WatchedTexts},
     ToolContext, ToolDef,
 };
 use anyhow::{bail, Context, Result};
@@ -42,11 +43,13 @@ struct PreparedUpdate {
     item: prost_types::Any,
     changed_domains: BTreeSet<ChangedDomain>,
     preserved: PreservedState,
+    texts: TextReport,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 struct UpdateFilters {
     reset_text: bool,
+    remove_extra_texts: bool,
     references: Option<BTreeSet<String>>,
     library_ids: Option<BTreeSet<String>>,
 }
@@ -158,6 +161,11 @@ struct UpdatePlan {
     changes: Vec<PlannedUpdate>,
     diagnostics: Vec<UpdateDiagnostic>,
     prepared_items: Vec<prost_types::Any>,
+    /// Filled on a conflict too: one unsupported footprint must not hide what
+    /// was found on the others.
+    texts: TextReport,
+    texts_not_evaluated: Vec<UnevaluatedTexts>,
+    watched_texts: WatchedTexts,
 }
 
 pub(crate) fn tool() -> ToolDef {
@@ -166,7 +174,8 @@ pub(crate) fn tool() -> ToolDef {
         "Plan or atomically apply KiCad's Update Footprints from Library operation to placed \
          footprints on the live board. Defaults to a non-mutating dry run; apply requires its \
          exact plan revision. Preserves placed-instance state and pad nets while refreshing \
-         supported library-owned content.",
+         supported library-owned content. Texts the library footprint does not have are kept \
+         and listed, or removed with remove_extra_texts.",
         json!({
             "type": "object",
             "properties": {
@@ -187,6 +196,10 @@ pub(crate) fn tool() -> ToolDef {
                 "reset_text": {
                     "type": "boolean", "default": false,
                     "description": "Restore Reference and Value presentation from the library while retaining their placed text"
+                },
+                "remove_extra_texts": {
+                    "type": "boolean", "default": false,
+                    "description": "Remove free texts the library footprint does not have, such as a stray REF** on silkscreen. By default they are kept. Both are listed in extra_texts; custom fields are always kept"
                 },
                 "dry_run": {
                     "type": "boolean",
@@ -330,6 +343,10 @@ pub(crate) async fn handle_update_footprints_from_library(
             let presentation = konnect_ipc::FootprintPresentation::from_items(&plan.prepared_items)?;
             let expected_layers = footprint_layer_states(&plan.prepared_items)?;
             let chamfers = konnect_ipc::FootprintChamfers::from_items(&plan.prepared_items)?;
+            let expected_texts = pcb_footprint_texts::watched_text_states(
+                &plan.prepared_items,
+                &plan.watched_texts,
+            )?;
             // KiCad reads the published footprint while the update is staged.
             // Check the UpdateItems acknowledgement, commit once, then verify the live result.
             client.run_commit("Update footprints from libraries", |client| {
@@ -339,6 +356,11 @@ pub(crate) async fn handle_update_footprints_from_library(
                 let observed = client.get_items_in(document, ObjectType::KotPcbFootprint)?;
                 chamfers.verify(&observed).context("footprint chamfer readback")?;
                 verify_footprint_layer_readback(&expected_layers, &observed)?;
+                pcb_footprint_texts::verify_watched_texts(
+                    &expected_texts,
+                    &observed,
+                    &plan.watched_texts,
+                )?;
                 presentation.verify(&observed).context("footprint presentation readback")
             })()
             .map_err(|error: anyhow::Error| {
@@ -395,7 +417,7 @@ enum LayerState {
     Field { name: String, geometry: Vec<u8> },
 }
 
-fn normalized_layer_text(text: &kiapi::board::types::BoardText) -> Result<Vec<u8>> {
+pub(super) fn normalized_layer_text(text: &kiapi::board::types::BoardText) -> Result<Vec<u8>> {
     let mut text = text.clone();
     text.id = None;
     text.parent = None;
@@ -720,6 +742,9 @@ fn plan_response(plan: &UpdatePlan, applied: bool) -> CallToolResult {
             "conflicts": plan.coverage.conflicts
         },
         "changes": plan.changes,
+        "extra_texts": plan.texts.extra,
+        "reset_texts": plan.texts.reset,
+        "texts_not_evaluated": plan.texts_not_evaluated,
         "diagnostics": plan.diagnostics,
         "undo": if applied {
             Some("Ctrl-Z reverses the whole footprint library update.")
@@ -742,6 +767,10 @@ fn preflight_conflict(message: impl Into<String>) -> CallToolResult {
             "conflicts": CountPair { planned: 1, applied: 0 }
         },
         "changes": [],
+        // Nothing was read, so an empty list would claim "no such texts".
+        "extra_texts": null,
+        "reset_texts": null,
+        "texts_not_evaluated": null,
         "diagnostics": [{
             "code": "preflight_conflict",
             "message": message.into()
@@ -801,18 +830,27 @@ fn parse_filters(args: &serde_json::Value) -> std::result::Result<UpdateFilters,
         Ok(parsed)
     }
 
-    let reset_text = match args.get("reset_text") {
-        None => false,
+    let flag = |field: &str| match args.get(field) {
+        None => Ok(false),
         Some(value) => value.as_bool().ok_or_else(|| ArgumentError {
-            field: "reset_text".into(),
+            field: field.into(),
             reason: "must be a boolean".into(),
-        })?,
+        }),
     };
     Ok(UpdateFilters {
-        reset_text,
+        reset_text: flag("reset_text")?,
+        remove_extra_texts: flag("remove_extra_texts")?,
         references: parse(args, "references")?,
         library_ids: parse(args, "library_ids")?,
     })
+}
+
+#[derive(Debug)]
+struct Candidate {
+    reference: String,
+    library_id: String,
+    item: prost_types::Any,
+    instance: kiapi::board::types::FootprintInstance,
 }
 
 fn plan_updates(
@@ -823,16 +861,11 @@ fn plan_updates(
     filters: &UpdateFilters,
     copper_layer_count: usize,
 ) -> UpdatePlan {
-    #[derive(Debug)]
-    struct Candidate {
-        reference: String,
-        library_id: String,
-        item: prost_types::Any,
-        instance: kiapi::board::types::FootprintInstance,
-    }
-
     let mut coverage = UpdateCoverage::default();
     let mut diagnostics = Vec::new();
+    let mut texts = TextReport::default();
+    let mut texts_not_evaluated = Vec::new();
+    let mut watched_texts = WatchedTexts::new();
     let mut candidates = Vec::new();
     let mut reference_counts = BTreeMap::<String, usize>::new();
 
@@ -840,6 +873,11 @@ fn plan_updates(
         let instance = match kiapi::board::types::FootprintInstance::decode(item.value.as_slice()) {
             Ok(instance) => instance,
             Err(error) => {
+                texts_not_evaluated.push(UnevaluatedTexts {
+                    reference: None,
+                    uuid: None,
+                    reason: "invalid_board_footprint".to_string(),
+                });
                 diagnostics.push(UpdateDiagnostic {
                     code: "invalid_board_footprint".to_string(),
                     message: format!("KiCad returned an invalid footprint: {error}"),
@@ -946,80 +984,22 @@ fn plan_updates(
         if candidate.library_id.is_empty() {
             continue;
         }
-        let Some((nickname, entry)) = candidate.library_id.split_once(':') else {
-            diagnostics.push(UpdateDiagnostic {
-                code: "invalid_library_id".to_string(),
-                message: format!(
-                    "footprint '{}' has malformed library id '{}'",
-                    candidate.reference, candidate.library_id
-                ),
-                reference: Some(candidate.reference),
-            });
-            continue;
-        };
-        if nickname.is_empty() || entry.is_empty() {
-            diagnostics.push(UpdateDiagnostic {
-                code: "invalid_library_id".to_string(),
-                message: format!(
-                    "footprint '{}' has malformed library id '{}'",
-                    candidate.reference, candidate.library_id
-                ),
-                reference: Some(candidate.reference),
-            });
-            continue;
-        }
-
-        let library_path = match super::library::resolve_footprint_path(
-            &candidate.library_id,
-            board_path.parent(),
-        ) {
-            Ok(path) => path,
-            Err(message) => {
-                diagnostics.push(UpdateDiagnostic {
-                    code: "footprint_library_resolution_failed".to_string(),
-                    message,
-                    reference: Some(candidate.reference),
-                });
-                continue;
-            }
-        };
-        let source = match std::fs::read_to_string(&library_path) {
-            Ok(source) => source,
-            Err(error) => {
-                diagnostics.push(UpdateDiagnostic {
-                    code: "footprint_library_read_failed".to_string(),
-                    message: format!("failed to read {}: {error}", library_path.display()),
-                    reference: Some(candidate.reference),
-                });
-                continue;
-            }
-        };
-        let library = match parse_library_footprint(&candidate.library_id, &source) {
-            Ok(library) => library,
-            Err(error) => {
-                diagnostics.push(UpdateDiagnostic {
-                    code: "unsupported_library_footprint".to_string(),
-                    message: format!("{error:#}"),
-                    reference: Some(candidate.reference),
-                });
-                continue;
-            }
-        };
-        let prepared = match build_updated_instance(
-            &candidate.instance,
-            &library,
+        let (prepared, source) = match prepare_candidate(
+            board_path,
+            &candidate,
             net_codes,
             routed_nets,
-            filters.reset_text,
+            filters,
             copper_layer_count,
         ) {
             Ok(prepared) => prepared,
-            Err(error) => {
-                diagnostics.push(UpdateDiagnostic {
-                    code: "footprint_update_conflict".to_string(),
-                    message: format!("{error:#}"),
+            Err(diagnostic) => {
+                texts_not_evaluated.push(UnevaluatedTexts {
                     reference: Some(candidate.reference),
+                    uuid: candidate.instance.id.map(|id| id.value),
+                    reason: diagnostic.code.clone(),
                 });
+                diagnostics.push(diagnostic);
                 continue;
             }
         };
@@ -1032,6 +1012,9 @@ fn plan_updates(
             coverage.unchanged.planned += 1;
         } else {
             coverage.changed.planned += 1;
+            if let Some(id) = candidate.instance.id {
+                watched_texts.insert(id.value, prepared.texts.extra_uuids());
+            }
             changes.push(PlannedUpdate {
                 reference: candidate.reference,
                 library_id: candidate.library_id,
@@ -1040,7 +1023,10 @@ fn plan_updates(
             });
             prepared_items.push(prepared.item);
         }
+        texts.append(prepared.texts);
     }
+    texts.sort();
+    texts_not_evaluated.sort();
 
     if !diagnostics.is_empty() {
         coverage.conflicts.planned = diagnostics.len();
@@ -1054,6 +1040,9 @@ fn plan_updates(
             changes,
             diagnostics,
             prepared_items,
+            texts,
+            texts_not_evaluated,
+            watched_texts,
         };
     }
 
@@ -1069,7 +1058,62 @@ fn plan_updates(
         changes,
         diagnostics,
         prepared_items,
+        texts,
+        texts_not_evaluated,
+        watched_texts,
     }
+}
+
+/// Rebuild one placed footprint from its library; also returns the library
+/// source, which is part of the plan revision.
+fn prepare_candidate(
+    board_path: &Path,
+    candidate: &Candidate,
+    net_codes: &BTreeMap<String, i32>,
+    routed_nets: &BTreeSet<String>,
+    filters: &UpdateFilters,
+    copper_layer_count: usize,
+) -> std::result::Result<(PreparedUpdate, String), UpdateDiagnostic> {
+    let refuse = |code: &str, message: String| UpdateDiagnostic {
+        code: code.to_string(),
+        message,
+        reference: Some(candidate.reference.clone()),
+    };
+    if candidate
+        .library_id
+        .split_once(':')
+        .is_none_or(|(nickname, entry)| nickname.is_empty() || entry.is_empty())
+    {
+        return Err(refuse(
+            "invalid_library_id",
+            format!(
+                "footprint '{}' has malformed library id '{}'",
+                candidate.reference, candidate.library_id
+            ),
+        ));
+    }
+    let library_path =
+        super::library::resolve_footprint_path(&candidate.library_id, board_path.parent())
+            .map_err(|message| refuse("footprint_library_resolution_failed", message))?;
+    let source = std::fs::read_to_string(&library_path).map_err(|error| {
+        refuse(
+            "footprint_library_read_failed",
+            format!("failed to read {}: {error}", library_path.display()),
+        )
+    })?;
+    let library = parse_library_footprint(&candidate.library_id, &source)
+        .map_err(|error| refuse("unsupported_library_footprint", format!("{error:#}")))?;
+    let prepared = build_updated_instance(
+        &candidate.instance,
+        &library,
+        net_codes,
+        routed_nets,
+        filters.reset_text,
+        copper_layer_count,
+        filters.remove_extra_texts,
+    )
+    .map_err(|error| refuse("footprint_update_conflict", format!("{error:#}")))?;
+    Ok((prepared, source))
 }
 
 fn parse_library_footprint(library_id: &str, source: &str) -> Result<LibraryFootprint> {
@@ -1147,6 +1191,7 @@ fn build_updated_instance(
     routed_nets: &BTreeSet<String>,
     reset_text: bool,
     copper_layer_count: usize,
+    remove_extra_texts: bool,
 ) -> Result<PreparedUpdate> {
     let current_definition = current
         .definition
@@ -1288,6 +1333,13 @@ fn build_updated_instance(
             *item = konnect_ipc::builders::pack_any(&text, "kiapi.board.types.BoardText");
         }
     }
+    // After the mirroring above: a kept text is already in board coordinates.
+    let texts = pcb_footprint_texts::reconcile_texts(
+        &field_text(&current.reference_field),
+        current_definition,
+        &mut definition,
+        remove_extra_texts,
+    )?;
     merge_custom_properties(
         &mut definition,
         current_definition,
@@ -1361,6 +1413,7 @@ fn build_updated_instance(
         item: konnect_ipc::builders::pack_any(&updated, "kiapi.board.types.FootprintInstance"),
         changed_domains,
         preserved,
+        texts,
     })
 }
 
@@ -1870,6 +1923,8 @@ fn field_text(field: &Option<kiapi::board::types::Field>) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod extra_texts;
+
     use super::*;
     use konnect_ipc::builders;
     use konnect_ipc::gen::kiapi;
@@ -1893,6 +1948,7 @@ mod tests {
             &BTreeSet::new(),
             true,
             2,
+            false,
         )
         .unwrap();
         let updated =
@@ -1928,6 +1984,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             2,
+            false,
         )
         .unwrap_err();
         assert!(error.to_string().contains("removes connected pad 2"));
@@ -2095,6 +2152,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             2,
+            false,
         )
         .unwrap();
         let mock = spawn_planner_mock(&board, prepared.item, false);
@@ -2375,6 +2433,7 @@ mod tests {
                 &BTreeSet::new(),
                 false,
                 2,
+                false,
             );
             let error = result.expect_err("nonfinite field rotation prepared a write");
             let message = format!("{error:#}");
@@ -2472,6 +2531,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             2,
+            false,
         )
         .unwrap();
         let mut applied =
@@ -2497,6 +2557,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             2,
+            false,
         )
         .unwrap();
         assert!(!preserved.changed_domains.contains(&ChangedDomain::Text));
@@ -2507,6 +2568,7 @@ mod tests {
             &BTreeSet::new(),
             true,
             2,
+            false,
         )
         .unwrap();
         assert!(reset.changed_domains.contains(&ChangedDomain::Text));
@@ -2521,6 +2583,7 @@ mod tests {
             &BTreeSet::new(),
             true,
             2,
+            false,
         )
         .unwrap();
         assert!(
@@ -2566,6 +2629,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             2,
+            false,
         )
         .unwrap();
         let applied =
@@ -2600,6 +2664,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             2,
+            false,
         )
         .unwrap();
         assert!(
@@ -2863,6 +2928,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             8,
+            false,
         )
         .unwrap();
         let updated =
@@ -2915,7 +2981,8 @@ mod tests {
             &BTreeMap::new(),
             &BTreeSet::new(),
             false,
-            2
+            2,
+            false
         )
         .is_err());
     }
@@ -2930,6 +2997,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             8,
+            false,
         )
         .unwrap();
         kiapi::board::types::FootprintInstance::decode(prepared.item.value.as_slice()).unwrap()
@@ -3452,6 +3520,7 @@ mod tests {
             &BTreeSet::from(["ROW1".to_string(), "COL1".to_string()]),
             false,
             2,
+            false,
         )
         .unwrap();
         let updated =
@@ -3606,6 +3675,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             2,
+            false,
         )
         .unwrap();
         let updated =
@@ -3654,6 +3724,7 @@ mod tests {
             &BTreeSet::from(["COL1".to_string()]),
             false,
             2,
+            false,
         )
         .unwrap_err();
 
@@ -3806,6 +3877,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             2,
+            false,
         )
         .unwrap_err();
 
@@ -3894,16 +3966,18 @@ mod tests {
                 current.orientation = Some(kiapi::common::types::Angle {
                     value_degrees: rotation,
                 });
-                let first =
-                    build_updated_instance(&current, &library, &net_codes, &routed, false, 2)
-                        .unwrap();
+                let first = build_updated_instance(
+                    &current, &library, &net_codes, &routed, false, 2, false,
+                )
+                .unwrap();
                 let applied =
                     kiapi::board::types::FootprintInstance::decode(first.item.value.as_slice())
                         .unwrap();
 
-                let second =
-                    build_updated_instance(&applied, &library, &net_codes, &routed, false, 2)
-                        .unwrap();
+                let second = build_updated_instance(
+                    &applied, &library, &net_codes, &routed, false, 2, false,
+                )
+                .unwrap();
 
                 assert!(
                     second.changed_domains.is_empty(),
@@ -3928,8 +4002,9 @@ mod tests {
             .unwrap()
             .entry_name = "Other".into();
         let before = current.clone();
-        let error = build_updated_instance(&current, &library, &nets, &BTreeSet::new(), false, 2)
-            .unwrap_err();
+        let error =
+            build_updated_instance(&current, &library, &nets, &BTreeSet::new(), false, 2, false)
+                .unwrap_err();
         assert!(error.to_string().contains("does not match"));
         assert_eq!(current, before);
 
@@ -3941,8 +4016,9 @@ mod tests {
             .items
             .push(current_pad("1", "OTHER", 13));
         let before = current.clone();
-        let error = build_updated_instance(&current, &library, &nets, &BTreeSet::new(), false, 2)
-            .unwrap_err();
+        let error =
+            build_updated_instance(&current, &library, &nets, &BTreeSet::new(), false, 2, false)
+                .unwrap_err();
         assert!(error
             .to_string()
             .contains("logical pad 1 carries multiple nets"));
@@ -3973,9 +4049,16 @@ mod tests {
                     ));
             }
             let before = current.clone();
-            let error =
-                build_updated_instance(&current, &library, &nets, &BTreeSet::new(), false, 2)
-                    .unwrap_err();
+            let error = build_updated_instance(
+                &current,
+                &library,
+                &nets,
+                &BTreeSet::new(),
+                false,
+                2,
+                false,
+            )
+            .unwrap_err();
             assert!(error.to_string().contains(expected), "{error:#}");
             assert_eq!(current, before);
         }
@@ -3992,6 +4075,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             2,
+            false,
         )
         .unwrap();
         let baseline =
@@ -4042,6 +4126,7 @@ mod tests {
             &BTreeSet::new(),
             false,
             2,
+            false,
         )
         .unwrap();
         let mut prepared =
@@ -4498,7 +4583,7 @@ mod tests {
         let net_codes = BTreeMap::from([("ROW1".to_string(), 11), ("COL1".to_string(), 12)]);
         let routed = BTreeSet::new();
         let applied =
-            build_updated_instance(&current, &base, &net_codes, &routed, false, 2).unwrap();
+            build_updated_instance(&current, &base, &net_codes, &routed, false, 2, false).unwrap();
         let applied =
             kiapi::board::types::FootprintInstance::decode(applied.item.value.as_slice()).unwrap();
         let changed_source =
@@ -4506,7 +4591,8 @@ mod tests {
         let changed = parse_library_footprint("Test:Socket", &changed_source).unwrap();
 
         let prepared =
-            build_updated_instance(&applied, &changed, &net_codes, &routed, false, 2).unwrap();
+            build_updated_instance(&applied, &changed, &net_codes, &routed, false, 2, false)
+                .unwrap();
 
         assert_eq!(
             prepared.changed_domains,
@@ -4666,6 +4752,7 @@ mod tests {
         MissingFootprint,
         Unavailable,
         RollbackFailure,
+        Altered(fn(&mut kiapi::board::types::FootprintInstance)),
     }
 
     struct PlannerMock {
@@ -4924,6 +5011,17 @@ mod tests {
                                     .as_mut()
                                     .unwrap()
                                     .mirrored = false;
+                                observed = builders::pack_any(
+                                    &decoded,
+                                    "kiapi.board.types.FootprintInstance",
+                                );
+                            }
+                            if let (true, ReadbackFault::Altered(alter)) = (update_applied, fault) {
+                                let mut decoded = kiapi::board::types::FootprintInstance::decode(
+                                    observed.value.as_slice(),
+                                )
+                                .unwrap();
+                                alter(&mut decoded);
                                 observed = builders::pack_any(
                                     &decoded,
                                     "kiapi.board.types.FootprintInstance",

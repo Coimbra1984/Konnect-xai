@@ -114,7 +114,8 @@ Follow this sequence for a clean PCB workflow:
    `dry_run: true`; apply only with `dry_run: false` and the exact returned
    `expected_plan_revision`. The requested board must be open in live KiCad, one
    apply is one undo entry, and unsupported or stale content returns a non-mutating
-   conflict instead of silently dropping it.
+   conflict instead of silently dropping it. Texts the library does not have are
+   kept and listed in `extra_texts`; `remove_extra_texts: true` removes them.
 4. **Place components** — position all footprints
 5. **Route traces** — connect all nets
 6. **Copper pour** — add ground/power zones last

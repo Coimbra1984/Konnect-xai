@@ -50,6 +50,7 @@ update_footprints_from_library(
   board,
   references?,
   library_ids?,
+  remove_extra_texts?,
   dry_run,
   expected_plan_revision?
 )
@@ -57,6 +58,16 @@ update_footprints_from_library(
 
 - Use `dry_run=true` and review `status`, `coverage`, `changes`, and
   `diagnostics`.
+- Free texts the library footprint does not have are kept and listed in
+  `extra_texts`. `remove_extra_texts=true` deletes them, for example a stray
+  `REF**` on silkscreen. It deletes every listed text of the selection, so
+  narrow it with `references` or `library_ids` if one was added on purpose.
+  Custom fields are always kept.
+- A text that stands in for a missing library text (same layer and position, or
+  same wording on another layer) counts as the library's and is reset.
+  `reset_texts` lists every library text whose wording, layer or position on the
+  board is replaced; review it before applying. `texts_not_evaluated` names footprints
+  that could not be compared; their texts are unknown, not absent.
 - Apply with `dry_run=false` and the exact returned `expected_plan_revision`.
 - Keep the requested board open in live KiCad; there is no closed-board file
   fallback.

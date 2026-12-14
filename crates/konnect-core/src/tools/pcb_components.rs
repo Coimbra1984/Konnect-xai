@@ -403,7 +403,7 @@ fn graphic_filled(node: &konnect_sexp::SexpNode) -> bool {
 }
 
 /// `(hide yes)` (modern) or a bare `hide` atom (legacy).
-fn text_hidden(node: &konnect_sexp::SexpNode) -> bool {
+pub(super) fn text_hidden(node: &konnect_sexp::SexpNode) -> bool {
     node.find_str("hide") == Some("yes")
         || node
             .children()

@@ -96,7 +96,7 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "audit_manufacturing",
             "Check saved Edge.Cuts geometry, footprint-side counts and origin proximity, \
-             and the saved project minimum track width for the selected fab house.",
+             visible REF** placeholder texts on silkscreen, and the saved project minimum track width for the selected fab house.",
             json!({
                 "type": "object",
                 "properties": {
@@ -660,11 +660,13 @@ async fn audit_manufacturing(
     }
 
     findings.extend(check_footprint_origin_proximity(&tree));
+    findings.extend(check_placeholder_silkscreen_text(&tree));
 
     let mut checked = vec![
         "outline_geometry",
         "footprint_sides",
         "footprint_origin_proximity",
+        "placeholder_silkscreen_text",
     ];
     let mut not_checked = vec![
         "outline_closure",
@@ -2016,6 +2018,78 @@ fn is_power_net_name(name: &str) -> bool {
         || upper.starts_with("V+")
 }
 
+/// Visible `REF**` placeholders on silkscreen. DRC names such a text only when
+/// it collides with something, so it reaches the fab unnoticed.
+fn check_placeholder_silkscreen_text(tree: &konnect_sexp::SexpNode) -> Vec<AuditFinding> {
+    const PLACEHOLDER: &str = "REF**";
+
+    let string = |node: &konnect_sexp::SexpNode, index| {
+        node.get(index)
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+    };
+    let mut findings = Vec::new();
+    for footprint in tree.find_all("footprint") {
+        // (is it a free text, content, node)
+        let mut texts = Vec::new();
+        let mut reference = String::new();
+        for (head, reference_kind) in [("property", "Reference"), ("fp_text", "reference")] {
+            for node in footprint.find_all(head) {
+                let kind = string(node, 1).unwrap_or_default();
+                let content = string(node, 2).unwrap_or_default();
+                if kind == reference_kind {
+                    reference = content.clone();
+                    texts.push((false, content, node));
+                } else if kind == "user" && head == "fp_text" {
+                    texts.push((true, content, node));
+                }
+            }
+        }
+        for (free, content, node) in texts {
+            let stray = content == PLACEHOLDER;
+            let expands = free && content == "${REFERENCE}" && reference == PLACEHOLDER;
+            let layer = node.find_str("layer").unwrap_or_default();
+            if !(stray || expands)
+                || !matches!(layer, "F.SilkS" | "B.SilkS")
+                || super::pcb_components::text_hidden(node)
+            {
+                continue;
+            }
+            let at = |node: &konnect_sexp::SexpNode, index| {
+                node.find("at")
+                    .and_then(|at| at.get_f64(index))
+                    .unwrap_or(0.0)
+            };
+            let (x, y) = konnect_sexp::geometry::transform_pad(
+                at(node, 1),
+                at(node, 2),
+                at(footprint, 1),
+                at(footprint, 2),
+                at(footprint, 3),
+            );
+            let uuid = node
+                .find_str("uuid")
+                .or_else(|| node.find_str("tstamp"))
+                .unwrap_or("none");
+            findings.push(AuditFinding {
+                severity: "warning",
+                category: "dfm",
+                component: Some(reference.clone()),
+                issue: format!(
+                    "Placeholder text '{PLACEHOLDER}' is visible on {layer} at ({x:.3}, {y:.3}), text UUID {uuid}"
+                ),
+                recommendation: if free && stray {
+                    "Dry-run update_footprints_from_library for this footprint. If the text is in extra_texts, apply with remove_extra_texts: true; if it is in reset_texts, a plain apply replaces it; if the footprint is unlinked or in texts_not_evaluated, it could not be compared; otherwise the library footprint itself defines the text. If another footprint has a duplicate reference, select this one with references; if its own reference is duplicated, make it unique first"
+                } else {
+                    "Assign a reference to the footprint or hide the text"
+                }
+                .to_string(),
+            });
+        }
+    }
+    findings
+}
+
 fn check_footprint_origin_proximity(tree: &konnect_sexp::parser::SexpNode) -> Vec<AuditFinding> {
     let fps = tree.find_all("footprint");
     let mut findings = Vec::new();
@@ -2212,6 +2286,104 @@ mod review_completion_tests {
             );
             assert_eq!(std::fs::read_to_string(&board).unwrap(), source);
         }
+    }
+
+    #[tokio::test]
+    async fn manufacturing_audit_names_visible_placeholder_texts_on_silkscreen() {
+        let tmp = TempDir::new().unwrap();
+        let board = tmp.path().join("placeholder.kicad_pcb");
+        std::fs::write(
+            &board,
+            r#"(kicad_pcb (gr_rect (start 0 0) (end 90 90) (layer "Edge.Cuts"))
+            (footprint "Lib:Stray" (layer "F.Cu") (at 10 20 90)
+                (property "Reference" "D1" (at 0 0) (layer "F.SilkS"))
+                (fp_text user "REF**" (at 2 0 90) (layer "F.SilkS") (uuid "stray"))
+                (fp_text user "REF**" (at 0 0) (layer "F.Fab") (uuid "fab"))
+                (fp_text user "REF**" (at 0 0) (layer "F.SilkS") (hide yes) (uuid "hidden"))
+                (fp_text user "REF** A" (at 0 0) (layer "F.SilkS") (uuid "other"))
+                (fp_text user "${REFERENCE}" (at 0 0) (layer "F.SilkS") (uuid "good")))
+            (footprint "Lib:Unnamed" (layer "B.Cu") (at 30 30)
+                (property "Reference" "REF**" (at 0 1) (layer "B.SilkS") (uuid "reference"))
+                (property "Value" "REF**" (at 0 1) (layer "B.Fab") (uuid "value")))
+            (footprint "Lib:HiddenReference" (layer "F.Cu") (at 50 50)
+                (property "Reference" "REF**" (at 0 0) (layer "F.SilkS") (hide yes))
+                (fp_text user "${REFERENCE}" (at 1 0) (layer "F.SilkS") (uuid "variable")))
+            (footprint "Lib:Back" (layer "B.Cu") (at 60 60 90)
+                (property "Reference" "U2" (at 0 0) (layer "B.SilkS"))
+                (fp_text user "REF**" (at 0 3 270) (layer "B.SilkS" knockout) (uuid "back"))
+                (fp_text user "REF**" (at 0 0) (layer "B.SilkS") hide (uuid "bare-hide")))
+            (footprint "Lib:Legacy" (layer "F.Cu") (at 70 70)
+                (fp_text reference "REF**" (at 0 0) (layer "F.SilkS") (tstamp "legacy"))))"#,
+        )
+        .unwrap();
+        let report = tool_json(
+            handle_audit_manufacturing(&json!({"board": board}), &test_ctx())
+                .await
+                .unwrap(),
+        );
+        assert!(report["coverage"]["checked"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("placeholder_silkscreen_text")));
+        let findings = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["issue"].as_str().unwrap().contains("laceholder"))
+            .collect::<Vec<_>>();
+        let expected = [
+            ("D1", "stray", "(10.000, 18.000)", true),
+            ("REF**", "reference", "(30.000, 31.000)", false),
+            ("REF**", "variable", "(51.000, 50.000)", false),
+            ("U2", "back", "(63.000, 60.000)", true),
+            ("REF**", "legacy", "(70.000, 70.000)", false),
+        ];
+        assert_eq!(findings.len(), expected.len(), "{report}");
+        for (finding, (component, uuid, position, stray)) in findings.into_iter().zip(expected) {
+            assert_eq!(finding["severity"], "warning");
+            assert_eq!(finding["category"], "dfm");
+            assert_eq!(finding["component"], component);
+            let issue = finding["issue"].as_str().unwrap();
+            assert!(issue.contains(uuid) && issue.contains(position), "{issue}");
+            let advice = finding["recommendation"].as_str().unwrap();
+            assert_eq!(advice.contains("remove_extra_texts"), stray, "{advice}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_design_review_counts_a_placeholder_text_as_a_warning() {
+        let tmp = TempDir::new().unwrap();
+        let schematic = tmp.path().join("clean.kicad_sch");
+        std::fs::write(
+            &schematic,
+            single_unit_schematic("Resistor_SMD:R_0603_1608Metric"),
+        )
+        .unwrap();
+        let board = tmp.path().join("clean.kicad_pcb");
+        std::fs::write(
+            board.with_extension("kicad_pro"),
+            json!({"board": {"design_settings": {"rules": {"min_track_width": 0.2}}}}).to_string(),
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        for text in ["R1", "REF**"] {
+            std::fs::write(
+                &board,
+                format!(
+                    r#"(kicad_pcb (gr_rect (start 0 0) (end 90 90) (layer "Edge.Cuts"))
+                    (footprint "Resistor_SMD:R_0603_1608Metric" (layer "F.Cu") (at 10 10)
+                        (property "Reference" "R1" (at 0 0) (layer "F.SilkS"))
+                        (fp_text user "{text}" (at 0 0) (layer "F.SilkS"))
+                        (pad "1" smd rect (at -1 0) (size 1 1) (layers "F.Cu") (net 1 "A"))
+                        (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu") (net 2 "B"))))"#
+                ),
+            )
+            .unwrap();
+            let report = review(&schematic, Some(&board)).await;
+            warnings.push(report["design_review"]["warnings"].clone());
+        }
+        // A complete review with a warning and no error is "NEEDS ATTENTION".
+        assert_eq!(warnings, [json!(0), json!(1)]);
     }
 
     #[tokio::test]

@@ -3,6 +3,34 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: a library refresh keeps and lists extra footprint texts
+
+`update_footprints_from_library` used to delete every free text that the placed
+footprint has and its library footprint does not, without naming it. It now
+behaves like KiCad's dialog.
+
+- **Changed default:** such texts are kept, with their UUID and style. A
+  footprint that differs from its library only by an extra text is now `noop`
+  instead of `ready`. Pass the new `remove_extra_texts: true` to delete them,
+  for example stray `REF**` texts on silkscreen. Custom fields are always kept.
+  A text that stands in for a missing library text (same layer and position, or
+  same wording on another layer) counts as the library's and is reset.
+- New response fields, also on `conflict`: `extra_texts` (each with `action`
+  `keep` or `remove`), `reset_texts` (library texts whose wording, layer or
+  position on the board is replaced) and `texts_not_evaluated` (footprints that
+  could not be compared, with the reason). All three are `null` when the board
+  could not be read.
+- `remove_extra_texts` is part of the plan revision, so revisions from an older
+  version are stale: run the dry run again.
+- After the commit, kept texts must be found under their UUID with the same
+  content and lock, and removed ones must be gone; otherwise the call returns
+  `ipc_outcome_unknown`.
+
+`audit_manufacturing` reports visible `REF**` placeholder texts on silkscreen as
+warnings (`placeholder_silkscreen_text` in `coverage.checked`).
+`run_design_review` includes them, so a board that had a clean verdict can now
+get `NEEDS ATTENTION`.
+
 ## Unreleased: title block on sheets and the board (#37)
 
 Three new tools, so a caller no longer asks the user to open Page Settings in

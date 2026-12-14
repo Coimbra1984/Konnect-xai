@@ -30,6 +30,7 @@ mod odb_archive;
 pub mod pcb_board;
 pub mod pcb_components;
 pub mod pcb_export;
+mod pcb_footprint_texts;
 pub(crate) mod pcb_footprint_update;
 pub mod pcb_routing;
 mod pcb_saved_reads;
