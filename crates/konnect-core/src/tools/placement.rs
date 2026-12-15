@@ -43,7 +43,9 @@ mod plan_status;
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
 use crate::tool;
-use crate::tools::{get_path, opt_positive_f64, with_board_ipc_classified, ToolContext, ToolDef};
+use crate::tools::{
+    get_path, opt_positive_f64, with_bound_board_ipc_classified, BoardBinding, ToolContext, ToolDef,
+};
 #[cfg(test)]
 use konnect_sexp::board::board_outline_bbox;
 use konnect_sexp::board::{
@@ -242,10 +244,23 @@ async fn handle_score_placement(
     // disk yet — the failure mode #595 was filed against. The saved file
     // remains the disclosed fallback for a closed or unreachable board;
     // scoring policy itself is unchanged either way.
-    let live = with_board_ipc_classified(ctx, &board, move |client, document| {
+    let live = with_bound_board_ipc_classified(ctx, &board, move |client, document| {
         client.save_document_to_string_in(document)
     })
     .await?;
+    let live = match live {
+        Ok(crate::tools::BoardBinding::Bound(value)) => Ok(value),
+        Ok(crate::tools::BoardBinding::Unserved {
+            absence,
+            remedy,
+            detail,
+        }) => {
+            return Ok(crate::tools::unserved_result(
+                absence, &remedy, detail, None,
+            ));
+        }
+        Err(failure) => Err(failure),
+    };
     let (content, source) = match live {
         Ok(content) => (content, "ipc"),
         Err(konnect_ipc::IpcFailure::Unreachable(_)) => match read_saved_board(&board)? {
@@ -1032,7 +1047,7 @@ async fn handle_bga_fanout(
             )
         })
         .collect();
-    let created = match super::with_board_ipc_classified(ctx, &board, move |c, _| {
+    let created = match with_bound_board_ipc_classified(ctx, &board, move |c, _| {
         c.apply_fanout(
             &net_stubs,
             &via_list,
@@ -1044,7 +1059,19 @@ async fn handle_bga_fanout(
     })
     .await?
     {
-        Ok(created) => created,
+        Ok(BoardBinding::Bound(created)) => created,
+        Ok(BoardBinding::Unserved {
+            absence,
+            remedy,
+            detail,
+        }) => {
+            return Ok(crate::tools::unserved_result(
+                absence,
+                &remedy,
+                detail,
+                Some("The fanout was not applied; the plan is unchanged."),
+            ))
+        }
         Err(failure) => {
             return Ok(CallToolResult::error(format!(
                 "fanout not applied: {failure}. The plan is unchanged; apply requires \

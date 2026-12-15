@@ -328,7 +328,15 @@ non-schematic startup paths.
 ### KiCad startup and PCB readiness
 
 Call **launch_kicad_ui** with **project** to start the KiCad Project Manager.
-With **wait_ready** enabled, generic project launch waits for IPC. A child
+It never starts a second instance: when a KiCad process is running, or the
+configured endpoint answers Ping, it spawns nothing and returns
+**launched: false** with **already_running: true** and a note naming the
+project (and its lock, when present) to open by hand in the running KiCad. A
+second KiCad would reopen the project without a prompt. On Windows the process
+check also sees other users' KiCad, which then suppresses the launch too. The
+readiness observation below still runs, so the call remains an idempotent
+"make sure KiCad is up". With **wait_ready** enabled, generic project launch
+waits for IPC. A child
 that exits during startup returns **launched: false**, its **exit_status**
 when available, and a bounded **stderr_tail**. Konnect reaps the child even
 if the caller stops waiting.
@@ -338,4 +346,7 @@ endpoint. **ipc_ready** describes the endpoint. **requested_open** describes
 whether that PCB was observed there. When only **board** is supplied, Konnect
 observes the existing endpoint without spawning a project manager. Open the
 board in PCB Editor if it is absent, then call **open_project** to confirm the
-same path. A timeout reports the most recent observation.
+same path. A timeout reports the most recent observation. KiCad's IPC API has
+no command that opens a board, so Konnect cannot open the PCB Editor itself;
+board tools that find only the project manager say so and name the board to
+open.

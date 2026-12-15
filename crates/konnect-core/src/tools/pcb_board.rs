@@ -13,8 +13,8 @@ use crate::tool;
 use crate::tools::board_source::{self, BoardSource};
 use crate::tools::live_board::{self, LiveBoard};
 use crate::tools::{
-    get_path, opt_str_list, require_f64, require_str, with_board_ipc_classified, ToolContext,
-    ToolDef,
+    get_path, opt_str_list, require_f64, require_str, with_bound_board_ipc_classified,
+    BoardBinding, BoardEditorAbsence, ToolContext, ToolDef,
 };
 use konnect_ipc::builders;
 use konnect_sexp::{
@@ -306,18 +306,35 @@ where
             LiveBoard::Uncertain(message) => {
                 BoardWrite::Refused(crate::tools::ipc_uncertain_result(&message))
             }
-            // An endpoint that served no board is mapped exactly as a
-            // rejection, which is what it was before those cases had names —
-            // `observed_live` and `absence` deliberately unread here. Whether
-            // a write should instead treat a proven-absent editor as
-            // permission is #577's question, not this one's.
-            LiveBoard::Rejected(message) | LiveBoard::Unserved { message, .. } => {
-                BoardWrite::Refused(CallToolResult::error(format!(
-                    "KiCAD rejected the {what} over IPC: {message}. \
+            LiveBoard::Rejected(message) => BoardWrite::Refused(CallToolResult::error(format!(
+                "KiCAD rejected the {what} over IPC: {message}. \
                  The board file was not modified — KiCAD is reachable and may hold this \
                  board open, so editing the file directly could be silently overwritten."
-                )))
-            }
+            ))),
+            // An endpoint that served no board still refuses, as it did before
+            // those cases had names — `observed_live` deliberately unread here.
+            // Whether a write should instead treat a proven-absent editor as
+            // permission is #577's question, not this one's. The refusal is
+            // typed (`editor_unavailable`), and only its wording follows
+            // `absence`: with no PCB Editor answering, "KiCad may hold this
+            // board open" is not the reason, and the remedy says what is.
+            LiveBoard::Unserved {
+                absence,
+                remedy,
+                detail,
+                ..
+            } => BoardWrite::Refused(crate::tools::unserved_result(
+                absence,
+                &remedy,
+                detail,
+                Some(match absence {
+                    BoardEditorAbsence::NoPcbEditor => "The board file was not modified.",
+                    BoardEditorAbsence::OpenDocumentsUnimplemented => {
+                        "KiCad is reachable and may hold this board open, so editing the file \
+                         directly could be silently overwritten. The board file was not modified."
+                    }
+                }),
+            )),
             LiveBoard::NotOpen { message, .. } => BoardWrite::File(NoLiveBoard::NotOpen(message)),
             LiveBoard::Unresolved(error) => {
                 BoardWrite::Refused(crate::tools::ipc_target_error_result(&error))
@@ -399,7 +416,7 @@ fn board_lock_refusal_from(
             &format!(
                 "KiCad sibling lock '{}' is present; its contents cannot prove whether an editor \
                  still owns newer in-memory state.",
-                lock_path.display()
+                konnect_sexp::paths::display_path(&lock_path)
             ),
         )),
         live_board::EditorLock::Unreadable(lock_path, error) => Some(unsafe_file_fallback(
@@ -408,7 +425,7 @@ fn board_lock_refusal_from(
             &format!(
                 "KiCad sibling lock '{}' could not be inspected ({error}); its absence cannot be \
                  established.",
-                lock_path.display()
+                konnect_sexp::paths::display_path(&lock_path)
             ),
         )),
     }
@@ -419,7 +436,10 @@ fn board_lock_refusal_from(
 /// be silently discarded on its next save — success reported, nothing kept
 /// (#192). For tools with no IPC implementation this guard is the honest
 /// alternative to [`attempt_ipc_write`]'s fallback. A reachable KiCAD holding
-/// a *different* board (or none) does not interfere with this file. An
+/// a *different* board does not interfere with this file. An endpoint with no
+/// PCB editor at all proceeds only when the board's lock is absent (a
+/// standalone pcbnew outside the endpoint still writes one), and a board seen
+/// live earlier only after clean-close evidence. An
 /// unreachable transport also proceeds after shared board-session evidence
 /// proves a clean close of this previously observed board.
 pub(crate) async fn refuse_if_board_open_in_kicad(
@@ -436,13 +456,35 @@ pub(crate) async fn refuse_if_board_open_in_kicad(
             ))),
             // KiCad answered at all, so it may hold this board; a rejection is
             // not the proof of absence this guard needs, and it is not proof of
-            // presence either. It refuses nothing.
-            //
-            // An endpoint that served no board lands here for the same reason
-            // it does in `attempt_ipc_write`: preserved as it was before those
-            // cases had names, not decided. These two gates disagree about what
-            // it permits, and that disagreement is #577's to settle.
-            LiveBoard::Rejected(_) | LiveBoard::Unserved { .. } | LiveBoard::NotOpen { .. } => None,
+            // presence either. It refuses nothing. (#577)
+            LiveBoard::Rejected(_) | LiveBoard::NotOpen { .. } => None,
+            // An endpoint that served no board permits the edit only on the
+            // same evidence an unreachable one does. A board this session saw
+            // live is released by the clean-close rule alone; any other board
+            // is refused while its lock is present — the trace of an editor,
+            // such as a standalone pcbnew, that no endpoint here can report.
+            LiveBoard::Unserved {
+                absence,
+                observed_live: true,
+                ..
+            } => {
+                if ctx.board_session.authorize_file_fallback(board_path) {
+                    // The clean close was just established. The lock is asked
+                    // for again because it can reappear between the two stats.
+                    board_lock_refusal(board_path)
+                } else {
+                    Some(lost_board_refusal(
+                        board_path,
+                        &format!(
+                            "Konnect previously reached KiCad with this board open, and KiCad \
+                             now {}.",
+                            absence.observed()
+                        ),
+                        false,
+                    ))
+                }
+            }
+            LiveBoard::Unserved { .. } => board_lock_refusal(board_path),
             LiveBoard::Uncertain(message) => Some(crate::tools::ipc_uncertain_result(&message)),
             LiveBoard::Recovered(message) => Some(crate::tools::ipc_recovered_result(&message)),
             LiveBoard::Unresolved(error) => Some(crate::tools::ipc_target_error_result(&error)),
@@ -1849,8 +1891,12 @@ async fn handle_get_board_info(
     // state of the last save — on a board with unsaved edits it disagreed with
     // the IPC-backed writers in this toolset, most visibly as layer_count 0 /
     // net_count 0 on a board KiCad was showing fully populated.
-    if let Ok((title_block, enabled, nets)) =
-        with_board_ipc_classified(ctx, &board_path, move |c, document| {
+    //
+    // Any failure falls back to the file, an endpoint that served no board
+    // (`Unserved`) included: this read refuses nothing, so it has no
+    // `editor_unavailable` to report and answers from the saved board.
+    if let Ok(BoardBinding::Bound((title_block, enabled, nets))) =
+        with_bound_board_ipc_classified(ctx, &board_path, move |c, document| {
             Ok((
                 c.get_title_block_in(document.clone())?,
                 c.get_enabled_layers_in(document.clone())?,
@@ -3973,10 +4019,10 @@ mod board_session_safety_tests {
         let server = spawn_one_document_response(&board);
         let ctx = ctx_talking_to(server.address().to_string());
 
-        let observation = with_board_ipc_classified(&ctx, &board, |_, _| Ok(()))
+        let observation = with_bound_board_ipc_classified(&ctx, &board, |_, _| Ok(()))
             .await
             .unwrap();
-        assert!(observation.is_ok());
+        assert!(matches!(observation, Ok(BoardBinding::Bound(()))));
         drop(server);
 
         let result = super::handle_add_mounting_hole(
@@ -4313,10 +4359,13 @@ mod board_session_safety_tests {
         }
     }
 
-    /// The other gate's half of the same preserved mapping. The file-only
-    /// guard, for tools with no IPC path, lets the edit through when KiCad
-    /// serves no board, as it let any rejection through before #656. The two
-    /// gates disagree about this state and that disagreement is #577's to
+    /// The other gate's half. The file-only guard, for tools with no IPC
+    /// path, lets the edit through when KiCad serves no board, this board was
+    /// never observed live and no sibling lock is present — the project
+    /// manager alone, with nothing that could overwrite the file. A lock, or
+    /// an earlier live observation not released by a clean close, refuses
+    /// (fork issue 7; see `no_pcb_editor_tests` and `live_board`). The two
+    /// gates still disagree about the lock-free state, and that is #577's to
     /// settle; pinned here so it cannot move by accident.
     #[tokio::test]
     async fn the_file_only_guard_still_lets_an_unserved_endpoint_through() {
@@ -4363,11 +4412,12 @@ mod board_session_safety_tests {
         let server = spawn_one_document_response(&board);
         let ctx = ctx_talking_to(server.address().to_string());
 
-        let rejected = with_board_ipc_classified(&ctx, &board, |_, _| -> anyhow::Result<()> {
-            anyhow::bail!("mock mutation rejected after board identification")
-        })
-        .await
-        .unwrap();
+        let rejected =
+            with_bound_board_ipc_classified(&ctx, &board, |_, _| -> anyhow::Result<()> {
+                anyhow::bail!("mock mutation rejected after board identification")
+            })
+            .await
+            .unwrap();
         assert!(matches!(
             rejected,
             Err(konnect_ipc::IpcFailure::Rejected(_))
@@ -4423,7 +4473,7 @@ mod board_session_safety_tests {
         let server = super::mounting_hole_tests::spawn_rejecting_kicad();
         let ctx = ctx_talking_to(server.address().to_string());
 
-        let result = with_board_ipc_classified(&ctx, &board, |_, _| Ok(()))
+        let result = with_bound_board_ipc_classified(&ctx, &board, |_, _| Ok(()))
             .await
             .unwrap();
 
@@ -6557,7 +6607,7 @@ mod board_info_paper_tests {
 
 /// One board read is one board lookup (#676).
 ///
-/// `with_board_ipc_classified` resolves the requested board before it runs
+/// `with_bound_board_ipc_classified` resolves the requested board before it runs
 /// its closure and hands the document over. A closure that calls
 /// `find_open_board` itself instead would pay a second `GetOpenDocuments`,
 /// each on its own socket, for a document it had already been given. The

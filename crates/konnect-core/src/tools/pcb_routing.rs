@@ -8,8 +8,8 @@ use crate::mcp::protocol::CallToolResult;
 use crate::tool;
 use crate::tools::board_source::{self, BoardSource};
 use crate::tools::{
-    get_path, invalid_arg, require_f64, require_str, with_board_ipc_classified,
-    with_bound_board_ipc_classified, BoardBinding, ToolContext, ToolDef,
+    get_path, invalid_arg, require_f64, require_str, with_bound_board_ipc_classified, BoardBinding,
+    ToolContext, ToolDef,
 };
 use anyhow::Context;
 use konnect_sexp::geometry::round6;
@@ -34,10 +34,16 @@ macro_rules! ipc {
             Err(konnect_ipc::IpcFailure::Target { error, .. }) => {
                 return Ok(crate::tools::ipc_target_error_result(&error))
             }
-            Ok(BoardBinding::Unserved { message, .. }) => {
-                return Ok(CallToolResult::error(format!(
-                    "KiCAD must be running with the board loaded (IPC error: {message})"
-                )))
+            // KiCad is running; the board is what is missing, and the
+            // remedy says how to get it there.
+            Ok(BoardBinding::Unserved {
+                absence,
+                remedy,
+                detail,
+            }) => {
+                return Ok(crate::tools::unserved_result(
+                    absence, &remedy, detail, None,
+                ))
             }
             Err(error) => {
                 return Ok(CallToolResult::error(format!(
@@ -735,7 +741,7 @@ async fn handle_plan_specctra_ses_import(
         Err(refusal) => return Ok(refusal),
     };
     let board_for_ipc = board.clone();
-    let result = with_board_ipc_classified(ctx, &board, move |client, document| {
+    let result = with_bound_board_ipc_classified(ctx, &board, move |client, document| {
         let before = client.save_document_to_string_in(document.clone())?;
         let plan = crate::specctra_ses::parse_import_plan(
             &board_for_ipc,
@@ -750,6 +756,19 @@ async fn handle_plan_specctra_ses_import(
         Ok(plan)
     })
     .await?;
+    let result = match result {
+        Ok(crate::tools::BoardBinding::Bound(value)) => Ok(value),
+        Ok(crate::tools::BoardBinding::Unserved {
+            absence,
+            remedy,
+            detail,
+        }) => {
+            return Ok(crate::tools::unserved_result(
+                absence, &remedy, detail, None,
+            ));
+        }
+        Err(failure) => Err(failure),
+    };
     match result {
         Ok(plan) => {
             let violations =
@@ -908,7 +927,7 @@ async fn handle_apply_specctra_ses(
     let cli_path = ctx.config.kicad_cli.clone();
     let runtime = tokio::runtime::Handle::current();
 
-    let result = with_board_ipc_classified(ctx, &board, move |client, document| {
+    let result = with_bound_board_ipc_classified(ctx, &board, move |client, document| {
         let open_boards = client.get_open_board_paths()?;
         if open_boards.len() != 1 {
             anyhow::bail!(
@@ -1110,6 +1129,19 @@ async fn handle_apply_specctra_ses(
         }
     })
     .await?;
+    let result = match result {
+        Ok(crate::tools::BoardBinding::Bound(value)) => Ok(value),
+        Ok(crate::tools::BoardBinding::Unserved {
+            absence,
+            remedy,
+            detail,
+        }) => {
+            return Ok(crate::tools::unserved_result(
+                absence, &remedy, detail, None,
+            ));
+        }
+        Err(failure) => Err(failure),
+    };
 
     match result {
         Ok(ApplyOutcome::TrackWidthBlocked(violations)) => {
@@ -1193,12 +1225,21 @@ async fn handle_delete_trace(
 
     let board_ipc = board.clone();
     let uuid_ipc = uuid.clone();
-    let deleted = match with_board_ipc_classified(ctx, &board, move |client, _| {
+    let deleted = match with_bound_board_ipc_classified(ctx, &board, move |client, _| {
         client.delete_trace_segment_verified(&board_ipc, &uuid_ipc)
     })
     .await?
     {
-        Ok(deleted) => deleted,
+        Ok(BoardBinding::Bound(deleted)) => deleted,
+        Ok(BoardBinding::Unserved {
+            absence,
+            remedy,
+            detail,
+        }) => {
+            return Ok(crate::tools::unserved_result(
+                absence, &remedy, detail, None,
+            ))
+        }
         Err(error) => {
             return Ok(CallToolResult::error(format!(
                 "KiCAD must be running with the board loaded (IPC error: {})",
@@ -4345,6 +4386,74 @@ mod specctra_track_width_tests {
                 served.lock().unwrap()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod specctra_without_a_pcb_editor_tests {
+    //! Revision 4, F1: an SES import against a KiCad with only its project
+    //! manager is `editor_unavailable`, not an untyped handler error.
+    use super::*;
+    use crate::specctra_ses::test_fixtures::{fixture, sample_ses};
+    use crate::tools::pcb_board::board_mock::ctx_talking_to;
+
+    #[tokio::test]
+    async fn apply_reports_a_missing_pcb_editor_as_editor_unavailable() {
+        let (dir, board, _source, manifest) = fixture();
+        let board = board.canonicalize().unwrap();
+        std::fs::write(
+            board.with_extension("kicad_pro"),
+            serde_json::to_string(&json!({
+                "board": { "design_settings": { "rules": { "min_track_width": 0.2 } } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let manifest_path = dir.path().join("board.konnect-manifest.json");
+        let ses_path = dir.path().join("board.ses");
+        std::fs::write(&manifest_path, manifest).unwrap();
+        std::fs::write(&ses_path, sample_ses()).unwrap();
+        let candidate = dir.path().join("candidate.kicad_pcb");
+        let kicad = crate::tools::no_pcb_editor_tests::spawn_project_manager(
+            konnect_ipc::gen::kiapi::common::ApiStatusCode::AsUnhandled,
+        );
+        let ctx = ctx_talking_to(kicad.address().to_string());
+
+        for result in [
+            handle_plan_specctra_ses_import(
+                &json!({ "board": board, "manifest_path": manifest_path, "ses_path": ses_path }),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+            handle_apply_specctra_ses(
+                &json!({
+                    "board": board,
+                    "manifest_path": manifest_path,
+                    "ses_path": ses_path,
+                    "candidate_output_path": candidate,
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap(),
+        ] {
+            let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
+                panic!("text response required");
+            };
+            let body: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(body["error"]["kind"], "editor_unavailable", "{body:#}");
+            assert_eq!(
+                body["error"]["reason"],
+                "no_pcb_editor_at_endpoint (AS_UNHANDLED)"
+            );
+            let message = body["message"].as_str().unwrap();
+            assert!(
+                message.contains(konnect_sexp::paths::display_path(&board).as_ref()),
+                "{message}"
+            );
+        }
+        assert!(!candidate.exists());
     }
 }
 

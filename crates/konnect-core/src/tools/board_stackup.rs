@@ -113,16 +113,16 @@ async fn handle_get_board_stackup(
                 format!("The stackup read did not complete: {error:#}"),
             ))
         }
-        Ok(BoardBinding::Unserved { message, .. }) => {
-            return Ok(CallToolResult::error_kind(
-                ToolErrorKind::EditorUnavailable {
-                    editor: "pcb".to_string(),
-                    reason: message.clone(),
-                },
-                format!(
-                    "KiCad must be running with the requested board open: {message}. The \
-                     stackup is read from the live board only; there is no file fallback."
-                ),
+        Ok(BoardBinding::Unserved {
+            absence,
+            remedy,
+            detail,
+        }) => {
+            return Ok(crate::tools::unserved_result(
+                absence,
+                &remedy,
+                detail,
+                Some("The stackup is read from the live board only; there is no file fallback."),
             ))
         }
         Err(konnect_ipc::IpcFailure::Target { error, .. }) => {

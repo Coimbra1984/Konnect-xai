@@ -26,6 +26,8 @@ mod library_footprint;
 pub(crate) mod live_board;
 pub mod manufacturing;
 pub(crate) mod navigation_target;
+#[cfg(test)]
+mod no_pcb_editor_tests;
 mod odb_archive;
 pub mod pcb_board;
 pub mod pcb_components;
@@ -625,45 +627,6 @@ pub(crate) fn ipc_uncertain_result(message: &str) -> CallToolResult {
     )
 }
 
-/// Run a board-targeted IPC call and remember the requested board as soon as
-/// KiCad positively identifies it. Observation happens before `f`, so a later
-/// command rejection, timeout, or editor crash cannot make the next file
-/// fallback treat this board as never having been live.
-///
-/// `f` receives the document KiCad resolved, exactly as
-/// [`with_bound_board_ipc_classified`] hands it over — asking for it again
-/// costs a second `GetOpenDocuments` (#676). The difference between the two
-/// helpers is only what an endpoint that served no board becomes: here it is
-/// flattened into a rejection, for the callers that had no name for it.
-pub(crate) async fn with_board_ipc_classified<T, F>(
-    ctx: &ToolContext,
-    board_path: &std::path::Path,
-    f: F,
-) -> anyhow::Result<Result<T, konnect_ipc::IpcFailure>>
-where
-    T: Send + 'static,
-    F: FnOnce(
-            &konnect_ipc::client::KiCadIpcClient,
-            konnect_ipc::gen::kiapi::common::types::DocumentSpecifier,
-        ) -> anyhow::Result<T>
-        + Send
-        + 'static,
-{
-    Ok(
-        match with_bound_board_ipc_classified(ctx, board_path, f).await? {
-            Ok(BoardBinding::Bound(value)) => Ok(value),
-            // Preserved, not decided. Every caller of this helper saw an
-            // endpoint that served no board as a plain rejection before those
-            // cases were given names, and this does not change what any of
-            // them do with it.
-            Ok(BoardBinding::Unserved { message, .. }) => {
-                Err(konnect_ipc::IpcFailure::Rejected(message))
-            }
-            Err(failure) => Err(failure),
-        },
-    )
-}
-
 /// Whether a board-targeted call reached the board at all.
 pub(crate) enum BoardBinding<T> {
     /// KiCad named one document for the requested board, and `f` ran.
@@ -671,11 +634,25 @@ pub(crate) enum BoardBinding<T> {
     /// KiCad answered without ever naming a board document, so nothing was
     /// identified and `f` never ran. `absence` says which of the two answers
     /// that was, because they support different statements about KiCad.
+    ///
+    /// `remedy` is the prose a person acts on, built for the requested board;
+    /// `detail` is short and stable — the reason code and KiCad's status name,
+    /// never KiCad's message text — for machine-readable `reason` fields.
     Unserved {
         absence: BoardEditorAbsence,
-        message: String,
+        remedy: String,
+        detail: String,
     },
 }
+
+/// The opening of every "no PCB Editor" remedy that has no lock to explain.
+pub(crate) const NO_PCB_EDITOR_HEADLINE: &str =
+    "KiCad is running, but no PCB Editor is reachable at this IPC endpoint \
+     (GetOpenDocuments: AS_UNHANDLED).";
+
+/// What the user must do by hand. KiCad 10.0.8's IPC API cannot open a board.
+const CANNOT_OPEN_A_BOARD: &str =
+    "Konnect cannot open it: KiCad's IPC API has no command for that.";
 
 /// Why KiCad answered a board-targeted call without naming a board.
 ///
@@ -721,7 +698,7 @@ impl BoardEditorAbsence {
 
     /// Classify the status KiCad answered with, or `None` when the refusal
     /// says nothing about whether documents can be named here.
-    fn from_error(error: &anyhow::Error) -> Option<Self> {
+    pub(crate) fn from_error(error: &anyhow::Error) -> Option<Self> {
         let status = konnect_ipc::ApiStatusError::from_error(error)?;
         let code =
             |code: konnect_ipc::gen::kiapi::common::ApiStatusCode| status.code == code as i32;
@@ -733,16 +710,115 @@ impl BoardEditorAbsence {
             None
         }
     }
+
+    /// As [`Self::from_error`], with the short, stable detail for a `reason`
+    /// field: the reason code and the status name KiCad sent, for example
+    /// `no_pcb_editor_at_endpoint (AS_UNHANDLED)`. Never KiCad's prose.
+    pub(crate) fn classify(error: &anyhow::Error) -> Option<(Self, String)> {
+        let absence = Self::from_error(error)?;
+        let status = konnect_ipc::ApiStatusError::from_error(error)?;
+        Some((
+            absence,
+            format!("{} ({})", absence.reason_code(), status.code_name),
+        ))
+    }
+
+    /// [`Self::remedy`] for `save_project`, which has no board path to name.
+    pub(crate) fn remedy_for_the_board(self) -> String {
+        match self {
+            Self::NoPcbEditor => no_pcb_editor_remedy_for_the_board(),
+            Self::OpenDocumentsUnimplemented => {
+                format!("KiCad is running but {}.", self.observed())
+            }
+        }
+    }
+
+    /// What a person can do about it, for `board`. For `NoPcbEditor` this
+    /// stats the board's sibling lock, so call it off the async thread where
+    /// one is at hand.
+    pub(crate) fn remedy(self, board: &std::path::Path) -> String {
+        match self {
+            Self::NoPcbEditor => no_pcb_editor_remedy(board, live_board::editor_lock(board)),
+            // That status says nothing about editors, so there is no manual
+            // step to promise.
+            Self::OpenDocumentsUnimplemented => {
+                format!("KiCad is running but {}.", self.observed())
+            }
+        }
+    }
 }
 
-/// As [`with_board_ipc_classified`], handing `f` the document KiCad resolved
-/// rather than leaving it to ask again.
+/// The remedy for an endpoint with no PCB Editor. A board lock is the trace a
+/// standalone pcbnew leaves: it holds the board, and no endpoint Konnect can
+/// reach reports it, so opening the board again would only open it twice.
+pub(crate) fn no_pcb_editor_remedy(
+    board: &std::path::Path,
+    lock: live_board::EditorLock,
+) -> String {
+    let board = konnect_sexp::paths::display_path(board);
+    match lock {
+        live_board::EditorLock::Absent => format!(
+            "{NO_PCB_EDITOR_HEADLINE} Open '{board}' in KiCad's PCB Editor (open its project in \
+             the project manager first if needed) and retry. {CANNOT_OPEN_A_BOARD}"
+        ),
+        live_board::EditorLock::Present(lock) | live_board::EditorLock::Unreadable(lock, _) => {
+            format!(
+                "KiCad's IPC endpoint has no PCB Editor, but '{}' shows that an editor outside \
+                 this endpoint (for example a standalone pcbnew) may hold '{board}'. Close that \
+                 editor, then open the board from the KiCad project manager and retry.",
+                konnect_sexp::paths::display_path(&lock)
+            )
+        }
+    }
+}
+
+/// The `save_project` remedy: it has no board path to name.
+pub(crate) fn no_pcb_editor_remedy_for_the_board() -> String {
+    format!(
+        "{NO_PCB_EDITOR_HEADLINE} Open the board in KiCad's PCB Editor and retry. \
+         {CANNOT_OPEN_A_BOARD}"
+    )
+}
+
+/// The one typed refusal for a board-targeted tool whose KiCad served no
+/// board ([`BoardBinding::Unserved`]), for both absences: `editor_unavailable`
+/// with the short `detail` as `reason`, and the remedy as the message, plus at
+/// most one sentence of what only the calling tool knows.
+pub(crate) fn unserved_result(
+    absence: BoardEditorAbsence,
+    remedy: &str,
+    detail: String,
+    context: Option<&str>,
+) -> CallToolResult {
+    debug_assert!(detail.starts_with(absence.reason_code()), "{detail}");
+    let message = match context {
+        Some(context) => format!("{remedy} {context}"),
+        None => remedy.to_string(),
+    };
+    CallToolResult::error_kind(
+        crate::mcp::error::ToolErrorKind::EditorUnavailable {
+            editor: "pcb".to_string(),
+            reason: detail,
+        },
+        message,
+    )
+}
+
+/// Run a board-targeted IPC call and remember the requested board as soon as
+/// KiCad positively identifies it. Observation happens before `f`, so a later
+/// command rejection, timeout, or editor crash cannot make the next file
+/// fallback treat this board as never having been live.
 ///
-/// Targeting is the whole point of this helper, and a closure that re-derives
-/// its own document pays a second `GetOpenDocuments` for the privilege. So
-/// does a `KiCadIpcClient` method with no document argument: it asks again,
-/// then reselects the bound board or fails with `StaleDocument` if that board
-/// has since closed.
+/// `f` receives the document KiCad resolved. Targeting is the whole point of
+/// this helper, and a closure that re-derives its own document pays a second
+/// `GetOpenDocuments` for the privilege (#676). So does a `KiCadIpcClient`
+/// method with no document argument: it asks again, then reselects the bound
+/// board or fails with `StaleDocument` if that board has since closed.
+///
+/// An endpoint that served no board is [`BoardBinding::Unserved`], never a
+/// rejection: every caller names that state itself, usually with
+/// [`unserved_result`]. (The flattening `with_board_ipc_classified` that
+/// hid it is gone, so the compiler finds any caller that forgets.)
 pub(crate) async fn with_bound_board_ipc_classified<T, F>(
     ctx: &ToolContext,
     board_path: &std::path::Path,
@@ -768,12 +844,14 @@ where
             // rendered message, so by the time the caller sees one the status
             // is gone — and the two unsupported statuses part company here,
             // because only one of them is evidence about KiCad's editors.
-            Err(error) => match BoardEditorAbsence::from_error(&error) {
-                Some(absence) => {
+            Err(error) => match BoardEditorAbsence::classify(&error) {
+                Some((absence, detail)) => {
                     return Ok(BoardBinding::Unserved {
                         absence,
-                        message: format!("{error:#}"),
-                    })
+                        // The lock stat belongs here, on the blocking pool.
+                        remedy: absence.remedy(&requested),
+                        detail,
+                    });
                 }
                 None => return Err(error),
             },

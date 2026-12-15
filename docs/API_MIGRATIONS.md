@@ -3,6 +3,113 @@
 Konnect's tool schemas are public API. This file records intentional argument
 removals and the supported replacement workflow.
 
+## Unreleased: KiCad running without a PCB Editor (fork issue 7)
+
+KiCad 10.0.8 has no IPC command that opens a board, so no tool opens one.
+Instead, every board tool that finds only the project manager says what to do,
+and `launch_kicad_ui` no longer starts a second KiCad. No argument changes.
+
+- Messages: board tools no longer relay KiCad's raw "no handler available for
+  request of type kiapi.common.commands.GetOpenDocuments (AS_UNHANDLED)". They
+  name the requested board and ask to open it in KiCad's PCB Editor. When the
+  board's `~<board>.kicad_pcb.lck` lock is present, the message says an editor
+  outside the endpoint (for example a standalone pcbnew) may hold the board.
+- `editor_unavailable.reason` (`board_source='live'` reads, `get_board_stackup`,
+  `set_placed_footprint_models`, `run_drc` and `get_drc_violations`
+  synchronization, `refill_zones`) is now a short,
+  stable code with the KiCad status, for example
+  `no_pcb_editor_at_endpoint (AS_UNHANDLED)` or
+  `open_documents_unimplemented_at_endpoint (AS_UNIMPLEMENTED)`, instead of
+  KiCad's message text. The prose is in `message`.
+- `save_project`: when the board document lookup finds no PCB Editor, or
+  KiCad does not implement that lookup, the kind changes from `handler_error`
+  to `editor_unavailable` (`editor: "pcb"`, `reason` as above). Only the
+  lookup is classified: when KiCad finds the board and then refuses
+  `SaveDocument`, even with `AS_UNHANDLED`, the result stays a save failure
+  (`handler_error`) with KiCad's text. The KiCad calls now run off the async
+  runtime as tracked work, so shutdown waits for a save already sent.
+- `export_specctra_dsn`: the same state is `editor_unavailable` instead of an
+  untyped "Specctra export refused" error. A successful export now records
+  the board as observed live, like the other live tools, so a later file-only
+  writer on that board needs a proven clean close first (the
+  `board_previously_observed_live` rule below).
+- `refill_zones`: the same state says "Zones were not refilled." instead of
+  claiming that CLI DRC was not started.
+- `open_project`: with no PCB Editor at the endpoint, `open_boards_error` and
+  `requested_check_error` hold the short code, `requested_open` is `null`
+  rather than `false` (a standalone pcbnew may hold the board), and `message`
+  says that no PCB Editor is reachable, with the board to open. The same now
+  holds when KiCad does not implement the open-document command
+  (`open_documents_unimplemented_at_endpoint (AS_UNIMPLEMENTED)`): the
+  requested board is no longer looked up a second time, `requested_open` is
+  `null`, `requested_check_error` repeats the code, and `message` says that
+  KiCad does not implement the command instead of claiming that no PCB Editor
+  is open.
+- Every board-targeted tool now reports this state the same way:
+  `editor_unavailable { editor: "pcb", reason: "<code> (<STATUS>)" }`, with the
+  remedy in `message` plus at most one sentence of the tool's own context
+  (for example "The board file was not modified."). Kind changes:
+  - from an untyped `handler_error` or plain error: `set_board_size`,
+    `add_board_outline`, `delete_graphics`, `add_mounting_hole`,
+    `add_board_text`, `add_zone` (and its alias `add_copper_pour`),
+    `import_svg_logo`, `place_component`,
+    `move_component`, `rotate_component`, `set_component_placements`,
+    `flip_component`, `edit_component`, `repair_corrupted_footprints`,
+    `list_board_footprint_graphics`, `edit_board_footprint_graphic`,
+    `delete_component`, `duplicate_component`, `get_component_pads`,
+    `place_component_array`, `align_components`, `route_trace`,
+    `route_pad_to_pad`, `add_via`, `modify_trace`, `route_differential_pair`,
+    `delete_trace`, `plan_specctra_ses_import`, `apply_specctra_ses`,
+    `score_placement`, `plan_bga_fanout` (apply) and `check_clearance`;
+  - `export_manufacturing_package` (JLCPCB assembly midpoints): from
+    `handler_error { reason: "native_midpoint_unavailable: …" }`; the message
+    still ends "no package was exported";
+  - `update_pcb_from_schematic`: from a preflight `conflict` diagnostic;
+  - `update_footprints_from_library`: from a preflight conflict with
+    `is_error: false`; it is now an error (`is_error: true`).
+  Other refusals of these two tools that are typed further down
+  (`unsafe_file_fallback`, `ambiguous_open_board`) are still folded into their
+  conflict diagnostics; that is known and unchanged. `get_board_info` still
+  falls back to the saved file, and a component edit whose readback fails
+  after a sent write still reports `ipc_uncertain`.
+- Selection tools (`get_editor_selection`, `resolve_navigation_target`,
+  `mutate_editor_selection`, `resolve_cross_probe_target`): when the requested
+  editor's own document list is not handled (`AS_UNHANDLED`), the kind changes
+  from `unsupported_capability` (or `stale_target` for the cross-probe) to
+  `editor_unavailable { editor: "pcb" | "schematic" }`. The new reason code
+  `no_schematic_editor_at_endpoint (AS_UNHANDLED)` joins
+  `no_pcb_editor_at_endpoint (AS_UNHANDLED)`; the cross-probe names whichever
+  editor is missing. An unsupported selection command itself stays
+  `unsupported_capability`. Only the selection readback is still
+  `stale_target`: when the editor closes between `get_editor_selection`'s
+  `GetSelection` and its document readback. Every other document lookup that
+  finds the editor gone reports `editor_unavailable`, including the lookups
+  `mutate_editor_selection` makes before sending and when it reads the
+  selection back afterwards; in the latter case the mutation was already
+  sent, so its effect in KiCad is unknown.
+- Saved-file answers (`board_source='auto'`): when Konnect saw the board live
+  earlier and its lock has since been removed (clean close),
+  `source_evidence.detail` now says so. The reason code is unchanged.
+- Lock paths in refusals are shown without Windows' `\\?\` prefix.
+- File-only board and `.kicad_pro` writers (`set_design_rules`,
+  `set_predefined_sizes`, `create_netclass`, `delete_netclass`,
+  `assign_net_to_class`, `set_board_title_block`, `place_decoupling_caps`,
+  `refine_placement_force_directed`) refuse up front with
+  `unsafe_file_fallback` when no PCB Editor answers and the board's lock is
+  present (`kicad_lock_present`) or cannot be inspected
+  (`kicad_lock_unreadable`), and with reason `board_previously_observed_live`
+  when this server saw the board live and no clean close was proven since.
+  Before, all of these cases passed this guard: the `.kicad_pro` writers then
+  reported `conflict` if the project lock was present too and otherwise wrote
+  the file, and the board-file writers were refused later by the atomic
+  writer's lock check. Reads follow the same clean-close rule.
+- `launch_kicad_ui` adds `already_running`. When a KiCad process runs or the
+  endpoint answers Ping, it spawns nothing and returns `launched: false`,
+  `already_running: true` and a `note` (not an error); every other result
+  carries `already_running: false`. The readiness
+  observation still runs and `timed_out` keeps its meaning. On Windows another
+  user's KiCad also suppresses the launch.
+
 ## Unreleased: title block on sheets and the board (#37)
 
 Three new tools, so a caller no longer asks the user to open Page Settings in

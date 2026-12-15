@@ -310,7 +310,9 @@ fn spawn_kicad_without_a_board_editor_at(address: String) -> MockIpcServer {
 
 /// How KiCad answers a board command with no PCB editor behind the endpoint:
 /// a completed round trip carrying `AS_UNHANDLED`, not a transport failure.
-fn no_board_editor_response(request: kiapi::common::ApiRequest) -> kiapi::common::ApiResponse {
+pub(crate) fn no_board_editor_response(
+    request: kiapi::common::ApiRequest,
+) -> kiapi::common::ApiResponse {
     assert!(request.message.is_some(), "a command");
     kiapi::common::ApiResponse {
         status: Some(kiapi::common::ApiResponseStatus {
@@ -764,6 +766,19 @@ async fn an_unimplemented_open_document_command_claims_nothing_about_editors() {
     let refused = scene.call("get_layer_list", Some("live")).await;
     assert!(refused.is_error, "{:?}", body_of(&refused));
     assert_eq!(kind_of(&refused).as_deref(), Some("editor_unavailable"));
+    let body = body_of(&refused);
+    assert_eq!(
+        body["error"]["reason"],
+        json!("open_documents_unimplemented_at_endpoint (AS_UNIMPLEMENTED)"),
+        "{body}"
+    );
+    // The status says nothing about editors, so the remedy promises no manual
+    // step that would bring one: no "open the board in the PCB Editor".
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(message.contains("does not implement"), "{message}");
+    assert!(!message.contains("PCB Editor"), "{message}");
+    assert!(!message.contains("and retry"), "{message}");
+    assert!(!message.contains("kiapi.common.commands"), "{message}");
 }
 
 /// The other side of the classifier. Only `AS_UNHANDLED` and

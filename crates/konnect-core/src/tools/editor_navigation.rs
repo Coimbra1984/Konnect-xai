@@ -284,7 +284,41 @@ fn parse_selection_target(args: &serde_json::Value) -> Result<IpcEditorDocument,
     }
 }
 
+/// The requested editor's own document list was not handled: that editor is
+/// not open at this endpoint. Decided by which request failed (the typed tag
+/// from `resolve_selection_document`), never by message text.
+fn missing_editor_result(error: &anyhow::Error) -> Option<CallToolResult> {
+    let missing = konnect_ipc::IpcEditorDocumentsUnavailable::from_error(error)?;
+    let (editor, label) = match missing.editor {
+        IpcEditorKind::Pcb => ("pcb", "PCB"),
+        IpcEditorKind::Schematic => ("schematic", "Schematic"),
+    };
+    let document = match (&missing.requested.document_path, &missing.requested.project) {
+        (Some(path), _) => {
+            konnect_sexp::paths::display_path(std::path::Path::new(path)).into_owned()
+        }
+        (None, Some(project)) => format!("the schematic of project {}", project.path),
+        (None, None) => "the requested document".to_string(),
+    };
+    Some(CallToolResult::error_kind(
+        ToolErrorKind::EditorUnavailable {
+            editor: editor.to_string(),
+            reason: format!(
+                "no_{editor}_editor_at_endpoint ({})",
+                missing.status.code_name
+            ),
+        },
+        format!(
+            "KiCad is running, but no {label} Editor is reachable at this IPC endpoint. \
+             Open {document} in KiCad's {label} Editor and retry."
+        ),
+    ))
+}
+
 fn selection_error_result(error: anyhow::Error) -> CallToolResult {
+    if let Some(result) = missing_editor_result(&error) {
+        return result;
+    }
     if let Some(unsupported) = error.downcast_ref::<konnect_ipc::IpcSchematicIdentityUnsupported>()
     {
         return CallToolResult::error_kind(
@@ -680,6 +714,9 @@ fn parse_selection_mutation_request(
 }
 
 fn selection_mutation_error_result(error: anyhow::Error) -> CallToolResult {
+    if let Some(result) = missing_editor_result(&error) {
+        return result;
+    }
     if let Some(target) = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<super::navigation_target::NavigationTargetError>())
@@ -859,6 +896,9 @@ fn live_cross_probe_document(
 }
 
 fn cross_probe_error_result(error: anyhow::Error) -> CallToolResult {
+    if let Some(result) = missing_editor_result(&error) {
+        return result;
+    }
     if let Some(cross_probe) = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<CrossProbeError>())
@@ -1768,6 +1808,246 @@ mod tests {
         assert_eq!(
             extract_error_kind(&result).as_deref(),
             Some("unresolved_cross_probe_destination")
+        );
+    }
+    /// The project manager plus, optionally, a Schematic Editor holding the
+    /// `nav` root sheet: `Ping` and `GetVersion` answer, and each editor kind
+    /// without an editor refuses its `GetOpenDocuments` with `AS_UNHANDLED`.
+    fn spawn_manager_with_editors(
+        project_path: String,
+        schematic_open: bool,
+    ) -> crate::test_support::MockIpcServer {
+        crate::test_support::MockIpcServer::spawn("editors-missing", move |request| {
+            let command = request.message.expect("command");
+            let ok = |message| kiapi::common::ApiResponse {
+                status: Some(kiapi::common::ApiResponseStatus {
+                    status: kiapi::common::ApiStatusCode::AsOk as i32,
+                    error_message: String::new(),
+                }),
+                header: None,
+                message,
+            };
+            if command.type_url.ends_with("GetVersion") {
+                return ok(Some(builders::pack_any(
+                    &kiapi::common::commands::GetVersionResponse {
+                        version: Some(kiapi::common::types::KiCadVersion {
+                            major: 10,
+                            minor: 0,
+                            patch: 8,
+                            full_version: "10.0.8".to_string(),
+                        }),
+                    },
+                    "kiapi.common.commands.GetVersionResponse",
+                )));
+            }
+            if !command.type_url.ends_with("GetOpenDocuments") {
+                return ok(None);
+            }
+            let query = kiapi::common::commands::GetOpenDocuments::decode(command.value.as_slice())
+                .expect("open documents");
+            let schematic =
+                query.r#type == kiapi::common::types::DocumentType::DoctypeSchematic as i32;
+            if !(schematic && schematic_open) {
+                return kiapi::common::ApiResponse {
+                    status: Some(kiapi::common::ApiResponseStatus {
+                        status: kiapi::common::ApiStatusCode::AsUnhandled as i32,
+                        error_message: "no handler available for request of type \
+                                        kiapi.common.commands.GetOpenDocuments"
+                            .to_string(),
+                    }),
+                    header: None,
+                    message: None,
+                };
+            }
+            ok(Some(builders::pack_any(
+                &kiapi::common::commands::GetOpenDocumentsResponse {
+                    documents: vec![kiapi::common::types::DocumentSpecifier {
+                        r#type: query.r#type,
+                        identifier: Some(
+                            kiapi::common::types::document_specifier::Identifier::SheetPath(
+                                kiapi::common::types::SheetPath {
+                                    path: vec![kiapi::common::types::Kiid {
+                                        value: "root".to_string(),
+                                    }],
+                                    path_human_readable: "/".to_string(),
+                                },
+                            ),
+                        ),
+                        project: Some(kiapi::common::types::ProjectSpecifier {
+                            name: "nav".to_string(),
+                            path: project_path.clone(),
+                        }),
+                    }],
+                },
+                "kiapi.common.commands.GetOpenDocumentsResponse",
+            )))
+        })
+    }
+
+    fn error_body(result: &CallToolResult) -> serde_json::Value {
+        let ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected text result");
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// F2: an editor that is not open is told apart from a build without
+    /// selection support by which request failed — the editor's own document
+    /// list — never by message text.
+    #[tokio::test]
+    async fn a_missing_editor_is_editor_unavailable_not_an_unsupported_capability() {
+        let project_path = selection_project_path().to_string();
+        let board = format!("{project_path}{}nav.kicad_pcb", std::path::MAIN_SEPARATOR);
+        let kicad = spawn_manager_with_editors(project_path.clone(), false);
+
+        let pcb = handle_get_editor_selection(
+            &json!({
+                "editor": "pcb",
+                "project_name": "nav",
+                "project_path": project_path,
+                "document_path": board,
+            }),
+            &context(kicad.address().to_string()),
+        )
+        .await
+        .unwrap();
+        let body = error_body(&pcb);
+        assert_eq!(body["error"]["kind"], "editor_unavailable", "{body}");
+        assert_eq!(body["error"]["editor"], "pcb", "{body}");
+        assert_eq!(
+            body["error"]["reason"],
+            "no_pcb_editor_at_endpoint (AS_UNHANDLED)"
+        );
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("no PCB Editor is reachable"), "{message}");
+        assert!(message.contains(&board), "{message}");
+        assert!(!message.contains("kiapi.common.commands"), "{message}");
+
+        let schematic = handle_get_editor_selection(
+            &json!({
+                "editor": "schematic",
+                "project_name": "nav",
+                "project_path": selection_project_path(),
+                "sheet_instance_path": ["root"],
+            }),
+            &context(kicad.address().to_string()),
+        )
+        .await
+        .unwrap();
+        let body = error_body(&schematic);
+        assert_eq!(body["error"]["kind"], "editor_unavailable", "{body}");
+        assert_eq!(body["error"]["editor"], "schematic", "{body}");
+        assert_eq!(
+            body["error"]["reason"],
+            "no_schematic_editor_at_endpoint (AS_UNHANDLED)"
+        );
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.contains("no Schematic Editor is reachable"),
+            "{message}"
+        );
+
+        let mutation = handle_mutate_editor_selection(
+            &json!({
+                "operation": "clear",
+                "editor": "pcb",
+                "project_name": "nav",
+                "project_path": selection_project_path(),
+                "document_path": board,
+                "object_kiids": []
+            }),
+            &context(kicad.address().to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            extract_error_kind(&mutation).as_deref(),
+            Some("editor_unavailable"),
+            "{:?}",
+            error_body(&mutation)
+        );
+    }
+
+    /// F2: the document to open is shown as a person would type it, never in
+    /// Windows' verbatim `\\?\` spelling. A no-op on Unix.
+    #[tokio::test]
+    async fn a_missing_editor_names_the_document_without_a_verbatim_prefix() {
+        let project_path = selection_project_path().to_string();
+        let board = format!("{project_path}{}nav.kicad_pcb", std::path::MAIN_SEPARATOR);
+        let requested = if cfg!(windows) {
+            format!(r"\\?\{board}")
+        } else {
+            board.clone()
+        };
+        let kicad = spawn_manager_with_editors(project_path.clone(), false);
+
+        let result = handle_get_editor_selection(
+            &json!({
+                "editor": "pcb",
+                "project_name": "nav",
+                "project_path": project_path,
+                "document_path": requested,
+            }),
+            &context(kicad.address().to_string()),
+        )
+        .await
+        .unwrap();
+
+        let body = error_body(&result);
+        assert_eq!(body["error"]["kind"], "editor_unavailable", "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains(&board), "{message}");
+        assert!(!message.contains(r"\\?\"), "{message}");
+    }
+
+    /// F2: the cross-probe names whichever editor is missing — here the
+    /// destination, after the schematic source was proven open.
+    #[tokio::test]
+    async fn a_cross_probe_names_the_missing_destination_editor() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("nav.kicad_pro"), "{}").unwrap();
+        let schematic = temp.path().join("nav.kicad_sch");
+        std::fs::write(
+            &schematic,
+            "(kicad_sch (uuid \"root\") \
+             (symbol (lib_id \"Device:C\") (at 1 2) (uuid \"sym-c10\") \
+               (property \"Reference\" \"C10\") \
+               (instances (project \"nav\" (path \"/root\" (reference \"C10\") (unit 1))))) \
+             (sheet_instances (path \"/\" (page \"1\"))))",
+        )
+        .unwrap();
+        let board = temp.path().join("nav.kicad_pcb");
+        std::fs::write(
+            &board,
+            "(kicad_pcb (footprint \"Capacitor:C\" (layer \"F.Cu\") (at 1 2) \
+             (uuid \"fp-c10\") (property \"Reference\" \"C10\") (path \"/sym-c10\")))",
+        )
+        .unwrap();
+        let project_path = temp.path().display().to_string();
+        let kicad = spawn_manager_with_editors(project_path.clone(), true);
+
+        let result = handle_resolve_cross_probe_target(
+            &json!({
+                "source_editor": "schematic",
+                "project_name": "nav",
+                "project_path": project_path,
+                "schematic_document_path": schematic.display().to_string(),
+                "pcb_document_path": board.display().to_string(),
+                "schematic_sheet_instance_path": ["root"],
+                "sheet_path_human_readable": "/",
+                "source_object_kiid": "sym-c10"
+            }),
+            &context(kicad.address().to_string()),
+        )
+        .await
+        .unwrap();
+
+        let body = error_body(&result);
+        assert_eq!(body["error"]["kind"], "editor_unavailable", "{body}");
+        assert_eq!(body["error"]["editor"], "pcb", "{body}");
+        assert_eq!(
+            body["error"]["reason"],
+            "no_pcb_editor_at_endpoint (AS_UNHANDLED)"
         );
     }
 }

@@ -225,26 +225,57 @@ where
         //
         // A board this session *did* see live is the exception: whatever the
         // endpoint answers now, that editor is no longer reachable and the
-        // saved file may be older than what it held.
+        // saved file may be older than what it held — unless the clean-close
+        // evidence releases it, exactly as it does for the write gates. Asked
+        // in the guard because asking is what consumes the observation.
+        LiveBoard::Unserved {
+            absence,
+            observed_live: true,
+            ..
+        } if !ctx.board_session.authorize_file_fallback(board_path) => {
+            BoardRead::Refused(lost_live_board(
+                board_path,
+                &format!(
+                    "Konnect previously reached KiCad with this board open, and KiCad now {}.",
+                    absence.observed()
+                ),
+            ))
+        }
+        LiveBoard::Unserved {
+            absence,
+            remedy,
+            detail,
+            ..
+        } if live_required => BoardRead::Refused(super::unserved_result(
+            absence,
+            &remedy,
+            detail,
+            Some(
+                "board_source='live' requires the exact board open in a reachable KiCad; ask \
+                 for board_source='saved' to read the last saved file instead.",
+            ),
+        )),
+        // Here `observed_live` can only mean that the clean-close evidence
+        // released the board above, so the answer says so: the reason code
+        // stays, and the detail explains why the file is current.
         LiveBoard::Unserved {
             absence,
             observed_live,
             ..
-        } if observed_live => BoardRead::Refused(lost_live_board(
-            board_path,
-            &format!(
-                "Konnect previously reached KiCad with this board open, and KiCad now {}.",
-                absence.observed()
-            ),
-        )),
-        LiveBoard::Unserved { message, .. } if live_required => {
-            BoardRead::Refused(not_live_enough(what, message))
+        } => {
+            let mut saved = no_live_board(
+                board_path,
+                absence.reason_code(),
+                &format!("KiCad is running but {}", absence.observed()),
+            );
+            if observed_live {
+                saved.detail.push_str(
+                    " Konnect saw this board open in KiCad earlier; its lock has since been \
+                     removed (clean close), so the saved file is authoritative.",
+                );
+            }
+            BoardRead::Saved(saved)
         }
-        LiveBoard::Unserved { absence, .. } => BoardRead::Saved(no_live_board(
-            board_path,
-            absence.reason_code(),
-            &format!("KiCad is running but {}", absence.observed()),
-        )),
 
         LiveBoard::LostAfterObservation { situation, .. } => {
             BoardRead::Refused(lost_live_board(board_path, situation))
@@ -313,7 +344,7 @@ fn no_live_board(board_path: &Path, base: &'static str, observed: &str) -> Saved
             detail: format!(
                 "{observed}, and the sibling lock '{}' is present; its contents cannot prove \
                  whether an editor still holds newer unsaved state.",
-                path.display()
+                konnect_sexp::paths::display_path(&path)
             ),
         },
         // An inspection that failed is not an absence, and saying "no lock was
@@ -323,7 +354,7 @@ fn no_live_board(board_path: &Path, base: &'static str, observed: &str) -> Saved
             detail: format!(
                 "{observed}, and the sibling lock '{}' could not be inspected ({error}), so its \
                  absence cannot be established.",
-                path.display()
+                konnect_sexp::paths::display_path(&path)
             ),
         },
     }
