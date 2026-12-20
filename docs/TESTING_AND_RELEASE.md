@@ -200,6 +200,15 @@ documentation tests, viewer, plugin, Nix, and PCM validation. The real-KiCad
 workflows install KiCad on demand. Apply the `run:e2e-kicad` label when a pull
 request needs hosted KiCad acceptance evidence.
 
+Temporary: the `ci.yml` jobs do not run on macOS (#286). GitHub-hosted macOS
+runners have been out of capacity since 2026-12-14, so macOS jobs are cancelled
+before they start. Until #286 restores them, a change that touches
+macOS-specific behavior (paths, file locks, KiCad's macOS install layout) needs
+a local macOS check recorded in the pull request. `release.yml` still builds
+for macOS. `e2e-kicad-unix.yml` (with the `run:e2e-kicad` label) and
+`npm-acceptance.yml` keep their macOS lanes, which the same outage can cancel;
+neither is required.
+
 The existing Windows workflow verifies and installs the official KiCad 10.0.5
 installer and continues to gate publication. The [macOS and Linux workflow](../.github/workflows/e2e-kicad-unix.yml)
 uses KiCad 10.0.8 on macOS arm64 and the newest KiCad 10.0.x on Ubuntu
