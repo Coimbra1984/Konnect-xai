@@ -10,7 +10,7 @@ Claude Code / Codex は、以下の6ステージで作業する。
 - 通常の新規作業は、このforkの最新 `main` を基点にする。remote名だけで対象を判断せず、接続先を確認する。
 - Scheduler管理のworktreeでは、用意されたブランチで作業し、main同期やブランチ切り替えを行わない。
 - 既存の固定ツールチェーンとlockfileを使い、無関係な依存更新を混ぜない。
-- 一時的な作業スペースは /Volumes/Storage/private を使うこと。/private はディスクスペースを逼迫させるので使わない。
+- 一時的な作業スペース（worktree、`CARGO_TARGET_DIR`、テストの一時ディレクトリ）は `~/.cache` 配下に作る。`/private`（`/tmp` を含む）はディスクスペースを逼迫させるので使わない。`/Volumes/Storage/private` はこのPCに存在しない。cargo のゲート前に空き容量を確認し、使い終えたビルドキャッシュは片付ける。
 
 ## 1. 仕様プランニング
 
@@ -45,6 +45,7 @@ cargo test --workspace --locked --doc
 cargo clippy --workspace --locked --all-targets -- -D warnings
 ```
 
+- `cargo` 経由のテストは `.cargo/config.toml` の `[env]` により、状態ディレクトリ（ロックファイルなど）としてチェックアウト直下の `target/konnect-test-state` を使う。`KONNECT_STATE_DIR` を明示した場合はそちらが優先される。
 - line・branch coverageは80%以上を維持する。計測結果を記録し、未計測を達成済みと表現しない。
 - 依存変更ではlockfileの差分と脆弱性を確認する。KiCad実機・viewer・plugin・packagingの検証は変更範囲に応じて追加する。
 - 失敗は修正して再検証する。実行できない検証は理由と未確認範囲を記録し、skipや環境制約による失敗をPASSと報告しない。

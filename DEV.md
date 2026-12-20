@@ -201,6 +201,22 @@ Konnect/
 - Cooperative lock files live under `KONNECT_STATE_DIR/locks` when that
   absolute override is set, otherwise under the platform local-data directory
   (`konnect/locks`). Reads never create files in the KiCad project.
+- Anything started through Cargo (`cargo test`, `cargo run`) defaults
+  `KONNECT_STATE_DIR` to `<checkout>/target/konnect-test-state` through
+  `.cargo/config.toml`, so tests leave no lock files in the user's data
+  directory (#199). A `cargo run` server therefore does not read the user's
+  `config.json`, templates or `jlcpcb.db`, does not find the native bridge
+  registrations the KiCad plugin writes under the real data root
+  (`native-bridge/`), and its locks do not exclude an installed Konnect
+  editing the same file (the revision check still refuses a change made since
+  the read). Export `KONNECT_STATE_DIR` (or `KONNECT_BRIDGE_DIR` for the
+  bridge only) or run the built binary directly to use the real state. The
+  default applies only when Cargo runs inside the checkout, because Cargo finds
+  `.cargo/config.toml` from the current directory; an empty but set
+  `KONNECT_STATE_DIR` also blocks it and falls back to the real data
+  directory. To clear lock files left by older
+  test runs, delete `<data directory>/konnect/locks` while no Konnect server is
+  writing; see `docs/TESTING_AND_RELEASE.md`.
 - Schematic writes also refuse while KiCad's sibling `~<name>.kicad_sch.lck`
   exists. KiCad records only a username and hostname, so Konnect cannot prove
   that a same-host or remote lock is stale; valid, foreign, empty, and malformed

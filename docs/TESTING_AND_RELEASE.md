@@ -13,6 +13,32 @@ cargo fmt --all -- --check
 `protoc` and its well-known type includes are required by
 `crates/konnect-ipc/build.rs`.
 
+### Test state directory
+
+Tests write Konnect state, including one cooperative lock file per written
+path that is never deleted. `.cargo/config.toml` sets `KONNECT_STATE_DIR` to
+`<checkout>/target/konnect-test-state` for every process Cargo starts, so
+`cargo test` does not touch the user's data directory. The path is relative to
+the checkout, not to `CARGO_TARGET_DIR`, and Git ignores it. A
+`KONNECT_STATE_DIR` already in the environment takes precedence; CI and the
+Nix `preCheck` set one explicitly. Run Cargo from inside the checkout: Cargo
+reads `.cargo/config.toml` from the current directory, so
+`--manifest-path` from elsewhere gets no default. An empty but set
+`KONNECT_STATE_DIR` also blocks the default and falls back to the user's data
+directory.
+
+`.github/scripts/check-test-state-isolation.sh` proves the default. It runs the
+workspace tests and doctests with `KONNECT_STATE_DIR` unset and `HOME` and
+`XDG_DATA_HOME` pointing at an empty directory, then fails if a `konnect`
+directory appears there or if no lock file reached
+`target/konnect-test-state/locks`. CI runs it on `ubuntu-latest`.
+
+Test runs before this default (#199) may have left lock files in
+`<data directory>/konnect/locks` (`~/Library/Application Support` on macOS,
+`~/.local/share` on Linux, `%LOCALAPPDATA%` on Windows). Delete that `locks`
+directory while no Konnect server is writing; Konnect recreates a lock file
+the next time it writes the path.
+
 ## v0.14.0 file-safety acceptance map
 
 The milestone implements these contracts together; version stamping, merge and
@@ -173,6 +199,15 @@ and evidence template, see the [KiCad E2E runbook](KICAD_E2E_RUNBOOK.md).
 documentation tests, viewer, plugin, Nix, and PCM validation. The real-KiCad
 workflows install KiCad on demand. Apply the `run:e2e-kicad` label when a pull
 request needs hosted KiCad acceptance evidence.
+
+Temporary: the `ci.yml` jobs do not run on macOS (#286). GitHub-hosted macOS
+runners have been out of capacity since 2026-12-14, so macOS jobs are cancelled
+before they start. Until #286 restores them, a change that touches
+macOS-specific behavior (paths, file locks, KiCad's macOS install layout) needs
+a local macOS check recorded in the pull request. `release.yml` still builds
+for macOS. `e2e-kicad-unix.yml` (with the `run:e2e-kicad` label) and
+`npm-acceptance.yml` keep their macOS lanes, which the same outage can cancel;
+neither is required.
 
 The existing Windows workflow verifies and installs the official KiCad 10.0.5
 installer and continues to gate publication. The [macOS and Linux workflow](../.github/workflows/e2e-kicad-unix.yml)

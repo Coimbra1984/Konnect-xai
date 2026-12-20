@@ -243,8 +243,14 @@ pub fn tools() -> Vec<ToolDef> {
              index in outcome.failures, and a call that applies nothing is an error \
              and writes nothing. \
              Within one edit each field lands on its own, so an edit with a refused \
-             field can be both applied and failed. When any edit sets a native attribute the \
-             batch is all-or-nothing instead.",
+             field can be both applied and failed. When any edit sets a native attribute or \
+             carries remove_fields or rename_fields the batch is all-or-nothing instead: any \
+             refused edit writes nothing, and those components are read back after the write. \
+             remove_fields and rename_fields follow edit_schematic_component's rules: mandatory \
+             fields cannot be removed or renamed, a rename onto an existing field or a field a \
+             KiCad 10 variant overrides is refused with plan_blocked, and repeating a remove or \
+             rename is a no-op (field_edits reports already_absent, already_renamed). A \
+             component edited this way must be named by only one edit.",
             json!({
                 "type": "object",
                 "properties": {
@@ -270,6 +276,16 @@ pub fn tools() -> Vec<ToolDef> {
                                     "type": "object",
                                     "additionalProperties": { "type": "string" },
                                     "description": "Additional property fields as key:value pairs"
+                                },
+                                "remove_fields": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "User field names to delete from every placed unit. Mandatory fields cannot be removed."
+                                },
+                                "rename_fields": {
+                                    "type": "object",
+                                    "additionalProperties": { "type": "string" },
+                                    "description": "{old: new} user field renames on every placed unit, keeping value, position and visibility."
                                 }
                             },
                             "required": ["reference"]
@@ -1389,6 +1405,101 @@ async fn handle_bulk_move(
     ))
 }
 
+const BATCH_EDIT: &str = "batch_edit_schematic_components";
+
+/// An `invalid_arg` from a per-item helper, re-pointed at `edits[index]`;
+/// any other refusal is returned unchanged.
+fn item_invalid_arg(index: usize, error: &CallToolResult) -> CallToolResult {
+    let body = match error.content.first() {
+        Some(crate::mcp::protocol::ToolContent::Text { text }) => {
+            serde_json::from_str::<Value>(text).unwrap_or_default()
+        }
+        _ => Value::Null,
+    };
+    match (
+        body.pointer("/error/field").and_then(Value::as_str),
+        body.pointer("/error/reason").and_then(Value::as_str),
+    ) {
+        (Some(field), Some(reason)) => invalid_arg(&format!("edits[{index}].{field}"), reason),
+        _ => error.clone(),
+    }
+}
+
+/// Parse each item's `remove_fields`/`rename_fields`, and refuse a reference
+/// that a structural item shares with any other item: the result would depend
+/// on item order. Errors carry the index of the item at fault.
+fn structural_requests(
+    edits: &[Value],
+) -> Result<Vec<Option<super::sch_field_edit::FieldEditRequest>>, (usize, CallToolResult)> {
+    let mut requests = Vec::with_capacity(edits.len());
+    let mut seen: BTreeMap<&str, bool> = BTreeMap::new();
+    for (index, edit) in edits.iter().enumerate() {
+        let request = super::sch_field_edit::FieldEditRequest::parse(
+            edit.get("remove_fields"),
+            edit.get("rename_fields"),
+        )
+        .and_then(|request| match &request {
+            Some(parsed) => parsed
+                .check_against(edit.get("fields").and_then(Value::as_object), None)
+                .map(|()| request),
+            None => Ok(request),
+        })
+        .map_err(|error| (index, item_invalid_arg(index, &error)))?;
+        let structural = request.is_some();
+        match edit.get("reference").and_then(Value::as_str) {
+            Some(reference) => {
+                if let Some(earlier_structural) = seen.insert(reference, structural) {
+                    if structural || earlier_structural {
+                        return Err((
+                            index,
+                            invalid_arg(
+                                "edits",
+                                &format!(
+                                    "'{reference}' is named by more than one item and one of \
+                                     them removes or renames fields; put every edit of \
+                                     '{reference}' in one item"
+                                ),
+                            ),
+                        ));
+                    }
+                }
+            }
+            None if structural => {
+                return Err((
+                    index,
+                    invalid_arg(
+                        &format!("edits[{index}].reference"),
+                        "required for remove_fields and rename_fields",
+                    ),
+                ))
+            }
+            None => {}
+        }
+        requests.push(request);
+    }
+    Ok(requests)
+}
+
+/// A verified commit that did not land cleanly, with the batch outcome: a
+/// refusal before the write applied nothing; a failed readback after it
+/// leaves the file unknown.
+pub(super) fn batch_commit_failure(
+    outcome: BatchOutcome,
+    error: &CallToolResult,
+    path: &std::path::Path,
+) -> CallToolResult {
+    if ItemFailure::from_result(0, error).kind == "mutation_outcome_uncertain" {
+        outcome.uncertain(error.clone(), path)
+    } else {
+        BatchOutcome {
+            applied: Vec::new(),
+            written: false,
+            ..outcome
+        }
+        .refuse(error, None, path)
+    }
+}
+
 async fn handle_batch_edit(
     args: &serde_json::Value,
     _ctx: &crate::tools::ToolContext,
@@ -1405,20 +1516,16 @@ async fn handle_batch_edit(
         Some(_) => return Ok(invalid_arg("create_missing", "must be a boolean")),
     };
 
+    let structural = match structural_requests(&edits_arr) {
+        Ok(requests) => requests,
+        Err((index, error)) => {
+            return Ok(BatchOutcome::new(edits_arr.len()).refuse(&error, Some(index), &sch_path))
+        }
+    };
+    let has_structural = structural.iter().any(Option::is_some);
     let mut attribute_patches = Vec::new();
     let mut prepared_edits = Vec::new();
-    for edit in &edits_arr {
-        // Structural field edits need the verified readback only
-        // edit_schematic_component has; an unknown key would otherwise be
-        // ignored and the call would report success.
-        for key in ["remove_fields", "rename_fields"] {
-            if edit.get(key).is_some() {
-                return Ok(invalid_arg(
-                    key,
-                    "batch edits cannot remove or rename fields; use edit_schematic_component",
-                ));
-            }
-        }
+    for (edit, request) in edits_arr.iter().zip(structural) {
         let patch = match super::sch_components::SymbolAttributePatch::parse(edit) {
             Ok(patch) => patch,
             Err(error) => return Ok(error),
@@ -1441,7 +1548,7 @@ async fn handle_batch_edit(
             }
             attribute_patches.push((reference.to_owned(), patch));
         }
-        prepared_edits.push((edit, patch));
+        prepared_edits.push((edit, patch, request));
     }
     let expected = read_consistent(&sch_path)?;
     let mut content = expected.clone();
@@ -1451,8 +1558,10 @@ async fn handle_batch_edit(
     let mut updated_unit_copies = 0;
     let mut created_unit_copies = 0;
     let mut result = BatchOutcome::new(edits_arr.len());
+    let mut field_edits: Vec<Value> = Vec::new();
+    let mut field_plans: Vec<(String, super::sch_components::BatchFieldPlan)> = Vec::new();
 
-    for (index, (edit_spec, attribute_patch)) in prepared_edits.into_iter().enumerate() {
+    for (index, (edit_spec, attribute_patch, request)) in prepared_edits.into_iter().enumerate() {
         let Some(reference) = edit_spec["reference"].as_str() else {
             let message = "Missing 'reference' in edit spec";
             errors.push(message.into());
@@ -1475,6 +1584,54 @@ async fn handle_batch_edit(
         let mut field_results = Vec::new();
         let mut updated_fields = BTreeSet::new();
         let mut created_fields = BTreeSet::new();
+        let mut assigned = BTreeMap::new();
+        let mut planned_names = None;
+
+        // A structural item binds its units by uuid like the single edit, and
+        // every write of the item goes to those blocks, re-found in the
+        // current text because earlier items shift offsets.
+        let bound =
+            |source: &str| super::sch_components::bound_unit_blocks(&sch_path, source, reference);
+        if let Some(request) = &request {
+            let plan = match bound(&content).map(|blocks| {
+                super::sch_field_edit::plan_field_edits(
+                    &content, reference, &blocks, request, BATCH_EDIT,
+                )
+            }) {
+                Ok(planned) => match planned? {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        let error = item_invalid_arg(index, &error);
+                        return Ok(result.refuse(&error, Some(index), &sch_path));
+                    }
+                },
+                Err(error) => return Ok(result.refuse(&error, Some(index), &sch_path)),
+            };
+            let text_references = match bound(&expected) {
+                Ok(blocks) => super::sch_field_edit::text_variable_references(
+                    &expected,
+                    reference,
+                    &blocks,
+                    &plan.absent_names(),
+                ),
+                Err(error) => return Ok(result.refuse(&error, Some(index), &sch_path)),
+            };
+            content = apply_edits(content, plan.edits.clone());
+            for (name, units) in &plan.removed {
+                component_changes.push(format!("removed {name} ({units} unit(s))"));
+            }
+            for (old, new, units) in &plan.renamed {
+                component_changes.push(format!("renamed {old} → {new} ({units} unit(s))"));
+            }
+            let mut entry = json!({
+                "index": index,
+                "reference": reference,
+                "text_variable_references": text_references
+            });
+            plan.report(&mut entry);
+            field_edits.push(entry);
+            planned_names = Some((plan.absent_names(), plan.renames()));
+        }
 
         // Standard fields, then arbitrary extra fields from the "fields" object.
         // Each is rewritten in every unit's block, which is where a multi-unit
@@ -1545,14 +1702,23 @@ async fn handle_batch_edit(
                 }
             }
 
-            let (next, counts) =
-                match set_property_value(&content, reference, &field, &new_val, may_create) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        errors.push(error);
-                        continue;
-                    }
-                };
+            let written = if request.is_some() {
+                match bound(&content) {
+                    Ok(blocks) => super::sch_components::set_property_value_in_blocks(
+                        &content, reference, &field, &new_val, may_create, blocks,
+                    ),
+                    Err(error) => return Ok(result.refuse(&error, Some(index), &sch_path)),
+                }
+            } else {
+                set_property_value(&content, reference, &field, &new_val, may_create)
+            };
+            let (next, counts) = match written {
+                Ok(result) => result,
+                Err(error) => {
+                    errors.push(error);
+                    continue;
+                }
+            };
             content = next;
             updated_unit_copies += counts.updated;
             created_unit_copies += counts.added;
@@ -1562,6 +1728,7 @@ async fn handle_batch_edit(
             if counts.added > 0 {
                 created_fields.insert(field.clone());
             }
+            assigned.insert(field.clone(), new_val.clone());
             let units = counts.updated + counts.added;
             component_changes.push(if units > 1 {
                 format!("{} → {} ({} units)", field, new_val, units)
@@ -1574,6 +1741,16 @@ async fn handle_batch_edit(
                 "updated_units": counts.updated,
                 "created_units": counts.added
             }));
+        }
+        if let Some((absent, renames)) = planned_names {
+            field_plans.push((
+                reference.to_owned(),
+                super::sch_components::BatchFieldPlan {
+                    absent,
+                    renames,
+                    assigned,
+                },
+            ));
         }
 
         if !attribute_patch.is_empty() {
@@ -1610,17 +1787,21 @@ async fn handle_batch_edit(
         }
     }
 
-    if !attribute_patches.is_empty() && !errors.is_empty() {
+    // Native attributes and field removals/renames are verified per
+    // component, so a batch carrying either is all-or-nothing.
+    if (!attribute_patches.is_empty() || has_structural) && !errors.is_empty() {
         let refused = BatchOutcome {
             failures: result.failures,
             ..BatchOutcome::new(edits_arr.len())
         };
+        let what = if has_structural {
+            "No fields, field removals or renames, or native attributes were updated"
+        } else {
+            "No fields or native attributes were updated"
+        };
         return Ok(outcome::batch_result(
             json!({
-                "message": format!(
-                    "No fields or native attributes were updated: {}",
-                    errors.join("; ")
-                ),
+                "message": format!("{what}: {}", errors.join("; ")),
                 "updated_count": 0,
                 "errors": errors
             }),
@@ -1630,32 +1811,82 @@ async fn handle_batch_edit(
         ));
     }
     result.written = content != expected;
-    let attributes_observed = if attribute_patches.is_empty() {
+    let attribute_count = attribute_patches.len();
+    let mut component_edits: Vec<super::sch_components::BatchComponentEdit> = attribute_patches
+        .into_iter()
+        .map(
+            |(reference, attributes)| super::sch_components::BatchComponentEdit {
+                reference,
+                attributes,
+                structural: None,
+            },
+        )
+        .collect();
+    let mut structural_only = Vec::new();
+    for (reference, plan) in field_plans {
+        match component_edits
+            .iter_mut()
+            .find(|edit| edit.reference == reference)
+        {
+            Some(edit) => edit.structural = Some(plan),
+            None => structural_only.push(super::sch_components::BatchComponentEdit {
+                reference,
+                attributes: Default::default(),
+                structural: Some(plan),
+            }),
+        }
+    }
+    component_edits.extend(structural_only);
+
+    let observed = if attribute_count == 0 && (component_edits.is_empty() || !result.written) {
         if result.written {
             write_schematic_if_unchanged(&sch_path, &expected, &content)?;
         }
         Vec::new()
     } else {
-        match super::sch_components::commit_attribute_batch(
+        match super::sch_components::commit_component_batch(
             &sch_path,
             &expected,
             &content,
-            &attribute_patches,
+            &component_edits,
         )? {
             Ok(observed) => observed,
-            Err(error) => return Ok(error),
+            Err(error) => return Ok(batch_commit_failure(result, &error, &sch_path)),
         }
     };
+    let observed_by_reference: BTreeMap<&str, &Value> = component_edits
+        .iter()
+        .map(|edit| edit.reference.as_str())
+        .zip(observed.iter())
+        .collect();
+    for entry in &mut field_edits {
+        let reference = entry["reference"].as_str().unwrap_or_default().to_owned();
+        let units = match observed_by_reference.get(reference.as_str()) {
+            Some(observed) => observed["units"].clone(),
+            None => {
+                match super::sch_components::observe_component(&sch_path, &content, &reference)? {
+                    Ok(observed) => observed["units"].clone(),
+                    Err(error) => return Ok(error),
+                }
+            }
+        };
+        entry["units"] = units;
+    }
+    let attributes_observed: Vec<Value> = observed.iter().take(attribute_count).cloned().collect();
 
+    let mut body = json!({
+        "attributes_observed": attributes_observed,
+        "updated_count": changed.len(),
+        "updated_unit_copies": updated_unit_copies,
+        "created_unit_copies": created_unit_copies,
+        "updated": changed,
+        "errors": errors
+    });
+    if has_structural {
+        body["field_edits"] = json!(field_edits);
+    }
     Ok(outcome::batch_result(
-        json!({
-            "attributes_observed": attributes_observed,
-            "updated_count": changed.len(),
-            "updated_unit_copies": updated_unit_copies,
-            "created_unit_copies": created_unit_copies,
-            "updated": changed,
-            "errors": errors
-        }),
+        body,
         &result,
         &sch_path,
         outcome::SAVED_FILE,

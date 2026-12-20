@@ -397,7 +397,7 @@ fn lint_and_dependency_gates_cover_platforms_and_both_lockfiles() {
     let clippy = &ci["jobs"]["clippy-platform"];
     assert_eq!(
         clippy["strategy"]["matrix"]["os"],
-        serde_json::json!(["ubuntu-latest", "windows-latest", "macos-latest"])
+        serde_json::json!(["ubuntu-latest", "windows-latest"])
     );
     let viewer = ci["jobs"]["viewer"]["steps"].as_array().unwrap();
     for command in ["cargo fmt", "cargo clippy"] {

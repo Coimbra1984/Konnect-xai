@@ -94,7 +94,7 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "edit_schematic_component",
-            "Update fields and native dnp, in_bom, on_board, exclude_from_sim and in_pos_files attributes consistently across every placed unit. Omitted attributes remain unchanged. Move or hide field text. remove_fields deletes user fields and rename_fields renames them on every placed unit, keeping value, position and visibility; mandatory fields (Reference, Value, Footprint, Datasheet, Description) cannot be removed or renamed, a rename onto an existing field or a field a KiCad 10 variant overrides is refused with plan_blocked, and the call is then all-or-nothing. A removed or renamed field leaves BOM columns and presets that name it. Setting a value the file already holds writes nothing (unchanged_fields); the same remove or rename twice is a no-op (already_absent, already_renamed). A power symbol's Value is its net name and cannot be changed here. Use uuid with new_reference to reassign one saved symbol instance instead of editing shared fields.",
+            "Update fields and native dnp, in_bom, on_board, exclude_from_sim and in_pos_files attributes consistently across every placed unit. Omitted attributes remain unchanged. Move or hide field text. remove_fields deletes user fields and rename_fields renames them on every placed unit, keeping value, position and visibility; mandatory fields (Reference, Value, Footprint, Datasheet, Description) cannot be removed or renamed, a rename onto an existing field or a field a KiCad 10 variant overrides is refused with plan_blocked, and the call is then all-or-nothing. A removed or renamed field leaves BOM columns and presets that name it. Setting a value the file already holds writes nothing (unchanged_fields); the same remove or rename twice is a no-op (already_absent, already_renamed). A power symbol's Value is its net name and cannot be changed here. Use uuid with new_reference to reassign one saved symbol instance instead of editing shared fields; it is refused with plan_blocked, naming each sheet and why, while a sheet of the project cannot be read.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2750,7 +2750,7 @@ pub(crate) fn set_property_value(
     set_property_value_in_blocks(content, reference, field, new_value, add_missing, blocks)
 }
 
-fn set_property_value_in_blocks(
+pub(super) fn set_property_value_in_blocks(
     content: &str,
     reference: &str,
     field: &str,
@@ -3249,7 +3249,13 @@ async fn handle_edit_schematic_component(
     let mut unchanged: Vec<String> = Vec::new();
     let field_plan = match &field_request {
         Some(request) => {
-            match plan_field_edits(&content, &reference, &bound_blocks(&content)?, request)? {
+            match plan_field_edits(
+                &content,
+                &reference,
+                &bound_blocks(&content)?,
+                request,
+                "edit_schematic_component",
+            )? {
                 Ok(plan) => Some(plan),
                 Err(error) => return Ok(error),
             }
@@ -3353,7 +3359,10 @@ async fn handle_edit_schematic_component(
             if let Some(reason) =
                 power_value_refusal(&content, &reference, &bound_blocks(&content)?)?
             {
-                return Ok(super::sch_field_edit::plan_blocked(vec![reason]));
+                return Ok(super::sch_field_edit::plan_blocked(
+                    "edit_schematic_component",
+                    vec![reason],
+                ));
             }
         }
         apply!("Value", val);
@@ -3688,37 +3697,144 @@ pub(crate) fn apply_placement_attribute_patch(
     }
 }
 
-pub(crate) fn commit_attribute_batch(
+/// One component a batch edit writes through the verified commit: its native
+/// attribute patch (possibly empty) and, for an item carrying
+/// `remove_fields`/`rename_fields`, what its readback must prove.
+pub(crate) struct BatchComponentEdit {
+    pub(crate) reference: String,
+    pub(crate) attributes: SymbolAttributePatch,
+    pub(crate) structural: Option<BatchFieldPlan>,
+}
+
+/// A batch item's removed and renamed names, and the field values the item
+/// itself assigned, so the readback expects every other original field.
+pub(crate) struct BatchFieldPlan {
+    pub(crate) absent: Vec<String>,
+    pub(crate) renames: Vec<(String, String)>,
+    pub(crate) assigned: BTreeMap<String, String>,
+}
+
+/// The unit blocks of `reference` in `content`, bound by uuid as the single
+/// edit binds them: missing, duplicated or ambiguous units are refused.
+pub(super) fn bound_unit_blocks(
+    path: &std::path::Path,
+    content: &str,
+    reference: &str,
+) -> Result<Vec<(usize, usize)>, CallToolResult> {
+    let target = component_target_from_source(path, content, reference)
+        .map_err(ComponentDeleteTargetError::into_result)?;
+    let indexed =
+        indexed_uuid_items(path, content).map_err(ComponentDeleteTargetError::into_result)?;
+    target
+        .units
+        .iter()
+        .map(|unit| {
+            indexed
+                .get(&unit.uuid)
+                .map(|item| item.range)
+                .ok_or_else(|| {
+                    ComponentDeleteTargetError::stale(
+                        path,
+                        format!("bound unit {} disappeared", unit.uuid),
+                    )
+                    .into_result()
+                })
+        })
+        .collect()
+}
+
+/// Read `reference` back from `content` without writing.
+pub(crate) fn observe_component(
+    path: &std::path::Path,
+    content: &str,
+    reference: &str,
+) -> anyhow::Result<Result<serde_json::Value, CallToolResult>> {
+    let target = match component_target_from_source(path, content, reference) {
+        Ok(target) => target,
+        Err(error) => return Ok(Err(error.into_result())),
+    };
+    let schematic = cse::Schematic::from_source(path, content)
+        .map_err(|error| anyhow::anyhow!("schematic is not readable: {error}"))?;
+    Ok(component_mutation_readback_from_schematic(
+        path,
+        &schematic,
+        &target.uuids(),
+        Some(&target.reference),
+    ))
+}
+
+fn batch_component_intent(
     path: &std::path::Path,
     expected: &str,
     content: &str,
-    patches: &[(String, SymbolAttributePatch)],
-) -> anyhow::Result<Result<Vec<serde_json::Value>, CallToolResult>> {
-    let mut intents = Vec::new();
-    for (reference, patch) in patches {
-        let mut target = match component_target_from_source(path, expected, reference) {
-            Ok(target) => target,
-            Err(error) => return Ok(Err(error.into_result())),
-        };
-        let edited = match component_target_from_source(path, content, reference) {
-            Ok(target) => target,
-            Err(error) => return Ok(Err(error.into_result())),
-        };
+    before: Option<&cse::Schematic>,
+    edit: &BatchComponentEdit,
+) -> Result<ComponentMutationIntent, CallToolResult> {
+    let mut target = component_target_from_source(path, expected, &edit.reference)
+        .map_err(ComponentDeleteTargetError::into_result)?;
+    let (Some(plan), Some(before)) = (&edit.structural, before) else {
+        let edited = component_target_from_source(path, content, &edit.reference)
+            .map_err(ComponentDeleteTargetError::into_result)?;
         for unit in &mut target.units {
             let Some(edited_unit) = edited
                 .units
                 .iter()
                 .find(|candidate| candidate.uuid == unit.uuid)
             else {
-                return Ok(Err(ComponentDeleteTargetError::stale(
+                return Err(ComponentDeleteTargetError::stale(
                     path,
                     "batch edit lost a bound unit",
                 )
-                .into_result()));
+                .into_result());
             };
             unit.fields = edited_unit.fields.clone();
         }
-        intents.push(ComponentMutationIntent::new(target.with_attributes(*patch)));
+        return Ok(ComponentMutationIntent::new(
+            target.with_attributes(edit.attributes),
+        ));
+    };
+    let observed_before = component_mutation_readback_from_schematic(
+        path,
+        before,
+        &target.uuids(),
+        Some(&target.reference),
+    )?;
+    Ok(ComponentMutationIntent::new(
+        target
+            .with_field_plan(&plan.absent, &plan.renames)
+            .with_fields(&plan.assigned)
+            .with_attributes(edit.attributes),
+    )
+    .with_field_plan(Some(FieldPlanIntent {
+        absent: plan.absent.clone(),
+        renames: plan.renames.clone(),
+        before: observed_before,
+    })))
+}
+
+/// Commit a batch edit whose items set native attributes or remove/rename
+/// fields: every such component is read back from the prospective document
+/// and again from the saved file.
+pub(crate) fn commit_component_batch(
+    path: &std::path::Path,
+    expected: &str,
+    content: &str,
+    edits: &[BatchComponentEdit],
+) -> anyhow::Result<Result<Vec<serde_json::Value>, CallToolResult>> {
+    let before = if edits.iter().any(|edit| edit.structural.is_some()) {
+        Some(
+            cse::Schematic::from_source(path, expected)
+                .map_err(|error| anyhow::anyhow!("schematic is not readable: {error}"))?,
+        )
+    } else {
+        None
+    };
+    let mut intents = Vec::with_capacity(edits.len());
+    for edit in edits {
+        match batch_component_intent(path, expected, content, before.as_ref(), edit) {
+            Ok(intent) => intents.push(intent),
+            Err(error) => return Ok(Err(error)),
+        }
     }
     let tree = parse_sexp(expected)?;
     let item_ids = extract_symbol_instances(&tree)
@@ -3730,7 +3846,7 @@ pub(crate) fn commit_attribute_batch(
         expected,
         content,
         item_ids,
-        "Edit native symbol attributes".to_owned(),
+        "Edit schematic components".to_owned(),
     )?;
     commit_verified_component_mutation(
         path,
